@@ -28,6 +28,29 @@ def x_cookies():
         cookies[key] = value
     return json.dumps(cookies)
 
+
+# Conservative advertising rules: never remove an entire ambiguous news post.
+AD_STRONG = re.compile(r'\b(?:flash sale|free delivery worldwide|use (?:my |our )?(?:promo )?code|at checkout|welcome bonus|deposit bonus|free bets|shop now|buy yours now|sign up bonus|referral link|join mega pari|get £\d+ in free bets)\b',re.I)
+AD_FOOTER = re.compile(r'^\s*(?:\[?18\+\s*[|–—-].*(?:begambleaware|gamble responsibly|midnite)|this show is sponsored by\s+@?(?:betano|midnite|bet365)|please gamble responsibly)\s*\]?\s*$',re.I)
+AD_LINK = re.compile(r'^\s*(?:https?://\S+|👇|🔗)\s*$',re.I)
+AD_GIVE = re.compile(r'\bgiveaway\b',re.I)
+AD_ENTER = re.compile(r'\b(?:to enter|follow @|rt this post|retweet this post)\b',re.I)
+
+def antiads(text, name=''):
+    lines=text.splitlines(); hits=[i for i,l in enumerate(lines) if AD_STRONG.search(l) or AD_FOOTER.fullmatch(l)]
+    if AD_GIVE.search(text) and AD_ENTER.search(text): return 'review',text,'Розыгрыш с условиями участия'
+    if not hits: return 'allow',text,''
+    # Only remove a separate trailing block; never edit a sentence internally.
+    start=hits[0]; prefix='\n'.join(lines[:start]).rstrip()
+    tail=lines[start:]
+    safe_tail=all(not l.strip() or AD_STRONG.search(l) or AD_FOOTER.fullmatch(l) or AD_LINK.fullmatch(l) for l in tail)
+    separate=start>0 and (not lines[start-1].strip() or AD_FOOTER.fullmatch(lines[start]))
+    # A long mixed sentence, quote or report about advertising is not a safe cut.
+    unsafe=any(re.search(r'[“”"]|\b(?:said|announced|reported|according to|Chelsea have|Chelsea has)\b',l,re.I) for l in tail if l.strip())
+    if prefix and separate and safe_tail and not unsafe and len(prefix.split())>=6:
+        return 'clean',prefix,'Отдельный рекламный блок в конце'
+    return 'review',text,'Рекламные признаки; безопасная граница не найдена'
+
 class Engine:
     def __init__(self):
         self.admin=int(env('ADMIN_ID')); self.chat=int(env('GROUP_ID')); self.thread=int(env('THREAD_ID'))
@@ -46,6 +69,8 @@ class Engine:
         self.api=API(str(self.path/'accounts.db'),raise_when_no_account=True)
         self.lock=asyncio.Lock(); self.tasks=[]; self.wake=asyncio.Event()
         self.seed()
+        self.run('CREATE TABLE IF NOT EXISTS ad_review(id TEXT PRIMARY KEY, original TEXT NOT NULL, proposed TEXT, reason TEXT, decision TEXT, ts REAL)')
+        self.run("INSERT OR IGNORE INTO settings VALUES('ad_mode','soft')")
         self.run('CREATE TABLE IF NOT EXISTS events(ts REAL, kind TEXT, author TEXT, post_id TEXT, detail TEXT)')
         self.run('CREATE INDEX IF NOT EXISTS events_ts ON events(ts)')
         for key in ('interval','limit'):
@@ -99,7 +124,23 @@ class Engine:
                     username=t.user.username
                     display_name=getattr(t.user,'displayname',None) or getattr(t.user,'displayName',None) or username
                     payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
-                    self.run('INSERT OR IGNORE INTO posts(id,payload,state,created) VALUES(?,?,?,?)',(str(t.id),payload,'pending',t.date.timestamp()))
+                    state='pending'
+                    mode=self.ad_mode()
+                    decision,cleaned,reason=antiads(text,name) if mode!='off' else ('allow',text,'')
+                    if decision!='allow':
+                        original=payload
+                        proposed=json.loads(payload); proposed['text']=cleaned
+                        # Media is not inspected: mixed posts with media require review.
+                        if photos and decision=='clean': decision='review'; reason+='; медиа не проверено'
+                        if mode=='soft':
+                            if decision=='clean': payload=json.dumps(proposed,ensure_ascii=False)
+                            else: state='ad_review'
+                        with self.db:
+                            self.db.execute('INSERT OR IGNORE INTO ad_review VALUES(?,?,?,?,?,?)',(str(t.id),original,json.dumps(proposed,ensure_ascii=False),reason,decision,time.time()))
+                            self.db.execute('INSERT OR IGNORE INTO posts(id,payload,state,created) VALUES(?,?,?,?)',(str(t.id),payload,state,t.date.timestamp()))
+                        self.event('ad_'+decision,name,t.id,reason)
+                    else:
+                        self.run('INSERT OR IGNORE INTO posts(id,payload,state,created) VALUES(?,?,?,?)',(str(t.id),payload,state,t.date.timestamp()))
                     self.wake.set()
         self.last_count=count
         if count==0: log.warning('Empty list timeline; check membership and access')
@@ -157,6 +198,16 @@ class Engine:
         return re.sub(r'^https?://(?:www\.)?(?:x|twitter)\.com/','',v.strip().lower()).split('?')[0].strip('/').lstrip('@')
     def event(self,kind,author='',post_id='',detail=''):
         self.run('INSERT INTO events VALUES(?,?,?,?,?)',(time.time(),kind,author,str(post_id),detail))
+    def ad_mode(self):
+        return self.db.execute("SELECT value FROM settings WHERE key='ad_mode'").fetchone()[0]
+    async def ad_list(self,reply):
+        rows=self.db.execute("SELECT a.*,p.state FROM ad_review a JOIN posts p ON p.id=a.id WHERE p.state='ad_review' ORDER BY a.ts LIMIT 10").fetchall()
+        if not rows: await reply('Нет публикаций на проверке.'); return
+        for r in rows:
+            d=json.loads(r['original']); proposed=json.loads(r['proposed'])
+            buttons=[InlineKeyboardButton('Оригинал',callback_data='adok:'+r['id']),InlineKeyboardButton('Пропустить',callback_data='adskip:'+r['id'])]
+            if proposed['text']!=d['text']: buttons.append(InlineKeyboardButton('Только очищенный текст',callback_data='adclean:'+r['id']))
+            await reply((r['reason']+'\n'+d['url']+'\n\n'+d['text'])[:3500],reply_markup=InlineKeyboardMarkup([buttons]),disable_web_page_preview=True)
     def stats(self,days):
         rows=self.db.execute("SELECT payload,sent_at-created FROM posts WHERE state='sent' AND sent_at>=?",(time.time()-days*86400,)).fetchall()
         delays=sorted(max(0,r[1]) for r in rows)
@@ -167,7 +218,8 @@ class Engine:
         return self.stats(1)+'\n\n'+f'🔵 BLUECORE | Панель управления\n\nПубликации: {"⏸ Пауза" if paused else "▶️ Активны"}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nОшибок X подряд: {self.errors}\nИнтервал: {self.interval} сек.\nЛимит: {self.limit}\nПоследняя проверка UTC: {time.strftime("%H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"}'
     def keyboard(self, page='home'):
         menus={
-            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats')],
+            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads')],
+            'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
             'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
             'words':[('📋 Список слов','listwords'),('➕ Добавить','addwords'),('➖ Удалить','removemanywords'),('🔍 Проверить фильтр','filtertest')],
@@ -182,6 +234,21 @@ class Engine:
         q=u.callback_query
         if u.effective_user.id!=self.admin or u.effective_chat.type!='private': await q.answer('Нет доступа'); return
         await q.answer(); action=q.data
+        if action=='ads':
+            await q.edit_message_text('🛡 Антиреклама\nРежим: '+self.ad_mode()+'\nНа проверке: '+str(self.db.execute("SELECT count(*) FROM posts WHERE state='ad_review'").fetchone()[0]),reply_markup=self.keyboard('ads')); return
+        if action in ('adsoft','admonitor','adoff'):
+            self.run("INSERT OR REPLACE INTO settings VALUES('ad_mode',?)",(action[2:],)); await q.message.reply_text('Режим сохранён: '+action[2:]); return
+        if action=='adlist': await self.ad_list(q.message.reply_text); return
+        if action.startswith(('adok:','adskip:','adclean:')):
+            choice,pid=action.split(':',1)
+            row=self.db.execute("SELECT a.* FROM ad_review a JOIN posts p ON p.id=a.id WHERE a.id=? AND p.state='ad_review'",(pid,)).fetchone()
+            if not row: await q.message.reply_text('Уже обработано.'); return
+            d=json.loads(row['original'] if choice!='adclean' else row['proposed'])
+            if choice=='adclean':
+                if d['text']==json.loads(row['original'])['text']: await q.message.reply_text('Нет безопасной очистки.'); return
+                d['photos']=[]
+            self.run("UPDATE posts SET state=?,payload=?,due=0 WHERE id=? AND state='ad_review'",('ad_skipped' if choice=='adskip' else 'pending',json.dumps(d,ensure_ascii=False),pid))
+            self.event('ad_manual',d['name'],pid,choice); self.wake.set(); await q.message.reply_text('Решение сохранено.'); return
         if action=='confirm':
             pending=c.user_data.pop('confirm',None)
             if pending: await self.execute_command(pending[0],[pending[1]],q.message.reply_text,c)
@@ -270,7 +337,7 @@ class Engine:
         if cmd=='pause': self.run("INSERT OR REPLACE INTO settings VALUES('paused','1')"); await reply('Публикации приостановлены.'); return
         if cmd=='resume': self.run("DELETE FROM settings WHERE key='paused'"); await reply('Публикации возобновлены.'); return
         if cmd=='test':
-            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.6 — connection test'); await reply('Тест отправлен.')
+            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.7 — connection test'); await reply('Тест отправлен.')
             except TelegramError as e: await reply(f'Ошибка Telegram: {e}')
             return
         if cmd=='status':
