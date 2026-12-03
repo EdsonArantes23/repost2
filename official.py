@@ -117,10 +117,68 @@ def article(html,url):
     h=s.select_one('h1'); title=d.get('headline') or (h.get_text(' ',strip=True) if h else '') or v.get('name') or meta('og:title')
     video='/en/video/' in url or meta('og:type').startswith('video') or bool(v and not d)
     root=s.select_one('article') or s.select_one('main')
-    body=d.get('articleBody') or ('\n\n'.join(p.get_text(' ',strip=True) for p in root.select('p') if p.get_text(strip=True)) if root else '')
+    structured=d.get('articleBody') or ''
+    if isinstance(structured,list): structured='\n\n'.join(str(x) for x in structured)
+    if '<p' in str(structured) or '<div' in str(structured):
+        structured=BeautifulSoup(str(structured),'html.parser').get_text('\n',strip=True)
+    blocks=[]
+    if root:
+        for node in root.select('p,h2,h3,h4,li'):
+            if node.find_parent(['nav','footer','header','aside']): continue
+            if node.name=='li' and node.find('p'): continue
+            text=node.get_text(' ',strip=True)
+            if text and text not in blocks: blocks.append(text)
+    rendered='\n\n'.join(blocks)
+    body=max((str(structured),rendered),key=len)
     desc=v.get('description') or meta('og:description') or d.get('description','')
     if not title or (not video and not body): raise ValueError('Article content unavailable')
     return dict(title=str(title),body=str(desc if video else body),description=str(desc),video=video,url=url)
+
+def units(text):
+    return len(text.encode('utf-16-le'))//2
+
+def split_text(text,limit):
+    chunks=[]; current=''
+    def add(piece,separator):
+        nonlocal current
+        if current and units(current+separator+piece)>limit:
+            chunks.append(current); current=''
+        current=current+separator+piece if current else piece
+    for paragraph in re.split(r'\n\s*\n|\n',text.strip()):
+        paragraph=paragraph.strip()
+        if not paragraph: continue
+        if units(paragraph)<=limit:
+            add(paragraph,'\n\n'); continue
+        for i,sentence in enumerate(re.split(r'(?<=[.!?])\s+',paragraph)):
+            if units(sentence)<=limit:
+                add(sentence,' ' if i else '\n\n'); continue
+            for word in sentence.split():
+                if units(word)<=limit: add(word,' '); continue
+                if current: chunks.append(current); current=''
+                piece=''
+                for char in word:
+                    if units(piece+char)>limit: chunks.append(piece); piece=''
+                    piece+=char
+                current=piece
+    if current: chunks.append(current)
+    return chunks
+
+def article_messages(d,target,test=False):
+    title=str(d['title'])[:500]
+    prefix=('🧪 TEST\n' if test else '')+title
+    body='Video inside' if d.get('video') else str(d.get('body') or d.get('description') or '').strip()
+    budget=4096-units(prefix)-units(target)-80
+    if budget<100: raise ValueError('Article URL too long')
+    chunks=split_text(body,budget) or ['']
+    messages=[]
+    for i,chunk in enumerate(chunks,1):
+        header=('<b>🧪 TEST</b>\n' if test else '')+'<b>'+escape(title)+'</b>'
+        if len(chunks)>1: header+=f'\n<b>Part {i}/{len(chunks)}</b>'
+        parts=[header]
+        if chunk: parts.append(escape(chunk))
+        if i==len(chunks): parts.append(escape(target))
+        messages.append('\n\n'.join(parts))
+    return messages
 
 class Official:
     def __init__(self,e):
@@ -149,21 +207,9 @@ class Official:
                 except asyncio.TimeoutError: pass
                 self.wake.clear()
     async def send_article(self,bot,d,target,test=False):
-        title=str(d['title'])[:500]
-        # Prefer publisher-provided description, not a cut-off body paragraph.
-        description=str(d.get('description') or '').strip()
-        if not description and not d.get('video'):
-            description=str(d.get('body','')).split('\n\n')[0].strip()
-        # Keep a brief source excerpt; never end with a dangling heading.
-        words=description.split()
-        if len(words)>25:
-            description=' '.join(words[:25]).rstrip(',:;')+'…'
-        if description.endswith(':'): description=''
-        parts=[('<b>🧪 TEST</b>\n' if test else '')+'<b>'+escape(title)+'</b>']
-        if d.get('video'): parts.append('Video inside')
-        elif description: parts.append(escape(description))
-        parts.append(escape(target))
-        await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text='\n\n'.join(parts),parse_mode='HTML',disable_web_page_preview=False)
+        messages=article_messages(d,target,test)
+        for message in messages:
+            await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text=message,parse_mode='HTML',disable_web_page_preview=True)
 
     async def test_latest(self,bot,count):
         if count not in (1,3,5): raise ValueError('Invalid test count')
@@ -220,11 +266,7 @@ class Official:
                         if item.get('category'):
                             self.e.run("UPDATE official_posts SET state='category_unknown' WHERE url=?",(u,)); continue
                         raise ValueError('Men’s Team category not confirmed')
-                    try: d=article(r.text,target)
-                    except ValueError:
-                        if not item.get('title'): raise
-                        soup=BeautifulSoup(r.text,'html.parser'); meta=soup.select_one('meta[property="og:description"]')
-                        d=dict(title=str(item['title']),body=meta.get('content','') if meta else '',video='video' in str(item.get('type','')).lower() or '/en/video/' in target,url=target)
+                    d=article(r.text,target)
                     self.e.run('UPDATE official_posts SET payload=? WHERE url=?',(json.dumps(d),u))
                 target=d.get('url',target)
                 if target!=u and self.e.db.execute("SELECT 1 FROM official_posts WHERE url=? AND state='sent'",(target,)).fetchone():
