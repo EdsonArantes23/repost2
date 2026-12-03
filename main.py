@@ -1,6 +1,7 @@
 from contextlib import aclosing
 import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
+from html import escape
 from telegram import InputMediaPhoto, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler
 from telegram.error import RetryAfter, TelegramError
@@ -88,7 +89,9 @@ class Engine:
                         if not any(re.search(r'(?<!\w)'+re.escape(w)+r'(?!\w)',text,re.I) for w in words): continue
                     media=getattr(t,'media',None)
                     photos=[p.url for p in getattr(media,'photos',[]) or [] if getattr(p,'url',None)]
-                    payload=json.dumps(dict(text=text,name=name,photos=photos,url=f'https://x.com/{name}/status/{t.id}'),ensure_ascii=False)
+                    username=t.user.username
+                    display_name=getattr(t.user,'displayname',None) or getattr(t.user,'displayName',None) or username
+                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
                     self.run('INSERT OR IGNORE INTO posts(id,payload,state,created) VALUES(?,?,?,?)',(str(t.id),payload,'pending',t.date.timestamp()))
                     self.wake.set()
         self.last_count=count
@@ -110,18 +113,23 @@ class Engine:
                 self.due=time.time()+min(1800,self.interval*2**min(self.errors,6))
                 log.warning('X list scan failed: %s',type(e).__name__)
     async def send(self,bot,p):
-        d=json.loads(p['payload']); text=d['text']; suffix=f"\n\nSource: @{d['name']}\n{d['url']}"; target=dict(chat_id=self.chat,message_thread_id=self.thread)
-        # One Telegram operation per post; long content remains accessible via original link.
-        full=text+suffix
+        d=json.loads(p['payload']); text=d['text']; target=dict(chat_id=self.chat,message_thread_id=self.thread)
+        username=d.get('username') or d['name']
+        display_name=d.get('display_name') or username
+        profile=f'https://x.com/{username}'
+        suffix=f"\n\n{display_name} | {profile}\n\n🔗 Post link: {d['url']}"
+        html_suffix=f"\n\n<b>{escape(display_name)}</b> | {escape(profile)}\n\n🔗 Post link: {escape(d['url'])}"
+        def units(s): return len(s.encode('utf-16-le'))//2
         def clip(s,n):
-            while len(s.encode('utf-16-le'))//2>n: s=s[:-1]
-            return s
-        if d['photos'] and len(full.encode('utf-16-le'))//2<=1024 and p['attempts']==0:
-            if len(d['photos'])==1: await bot.send_photo(**target,photo=d['photos'][0],caption=full)
-            else: await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=full if i==0 else None) for i,url in enumerate(d['photos'][:10])])
+            if units(s)<=n: return s
+            return s.encode('utf-16-le')[:max(0,n-1)*2].decode('utf-16-le',errors='ignore')+'…'
+        full=escape(text)+html_suffix
+        if d['photos'] and units(text+suffix)<=1024 and p['attempts']==0:
+            if len(d['photos'])==1: await bot.send_photo(**target,photo=d['photos'][0],caption=full,parse_mode='HTML')
+            else: await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=full if i==0 else None,parse_mode='HTML' if i==0 else None) for i,url in enumerate(d['photos'][:10])])
         else:
-            if len(full.encode('utf-16-le'))//2>4096: full=clip(text,3800)+'…'+suffix
-            await bot.send_message(**target,text=full,disable_web_page_preview=False)
+            full=escape(clip(text,4096-units(suffix)))+html_suffix
+            await bot.send_message(**target,text=full,parse_mode='HTML',disable_web_page_preview=True)
     async def publish(self,bot):
         while True:
             self.wake.clear()
@@ -175,7 +183,7 @@ class Engine:
         if cmd=='pause': self.run("INSERT OR REPLACE INTO settings VALUES('paused','1')"); await reply('Публикации приостановлены.'); return
         if cmd=='resume': self.run("DELETE FROM settings WHERE key='paused'"); await reply('Публикации возобновлены.'); return
         if cmd=='test':
-            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.2 — connection test'); await reply('Тест отправлен.')
+            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.4 — connection test'); await reply('Тест отправлен.')
             except TelegramError as e: await reply(f'Ошибка Telegram: {e}')
             return
         if cmd=='status':
