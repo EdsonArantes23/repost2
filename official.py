@@ -120,11 +120,11 @@ def article(html,url):
     body=d.get('articleBody') or ('\n\n'.join(p.get_text(' ',strip=True) for p in root.select('p') if p.get_text(strip=True)) if root else '')
     desc=v.get('description') or meta('og:description') or d.get('description','')
     if not title or (not video and not body): raise ValueError('Article content unavailable')
-    return dict(title=str(title),body=str(desc if video else body),video=video,url=url)
+    return dict(title=str(title),body=str(desc if video else body),description=str(desc),video=video,url=url)
 
 class Official:
     def __init__(self,e):
-        self.e=e; self.thread=int(os.getenv('OFFICIAL_THREAD_ID',str(e.thread))); self.interval=max(60,int(os.getenv('OFFICIAL_INTERVAL','120'))); self.wake=asyncio.Event(); self.last='Нет проверок'
+        self.e=e; self.thread=int(os.getenv('OFFICIAL_THREAD_ID',str(e.thread))); self.interval=max(60,int(os.getenv('OFFICIAL_INTERVAL','120'))); self.wake=asyncio.Event(); self.test_lock=asyncio.Lock(); self.last='Нет проверок'
         e.run('CREATE TABLE IF NOT EXISTS official_posts(url TEXT PRIMARY KEY,state TEXT NOT NULL, payload TEXT)')
         e.run('CREATE TABLE IF NOT EXISTS official_retry(url TEXT PRIMARY KEY, attempts INTEGER, next_at REAL)')
         e.run('CREATE TABLE IF NOT EXISTS official_ids(id TEXT PRIMARY KEY)')
@@ -148,6 +148,48 @@ class Official:
                 try: await asyncio.wait_for(self.wake.wait(),self.interval)
                 except asyncio.TimeoutError: pass
                 self.wake.clear()
+    async def send_article(self,bot,d,target,test=False):
+        title=str(d['title'])[:500]
+        # Prefer publisher-provided description, not a cut-off body paragraph.
+        description=str(d.get('description') or '').strip()
+        if not description and not d.get('video'):
+            description=str(d.get('body','')).split('\n\n')[0].strip()
+        # Keep a brief source excerpt; never end with a dangling heading.
+        words=description.split()
+        if len(words)>25:
+            description=' '.join(words[:25]).rstrip(',:;')+'…'
+        if description.endswith(':'): description=''
+        parts=[('<b>🧪 TEST</b>\n' if test else '')+'<b>'+escape(title)+'</b>']
+        if d.get('video'): parts.append('Video inside')
+        elif description: parts.append(escape(description))
+        parts.append(escape(target))
+        await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text='\n\n'.join(parts),parse_mode='HTML',disable_web_page_preview=False)
+
+    async def test_latest(self,bot,count):
+        if count not in (1,3,5): raise ValueError('Invalid test count')
+        if self.test_lock.locked(): return 'Тест уже выполняется.'
+        async with self.test_lock:
+            sent=0; errors=0; checked=0; seen=set()
+            async with httpx.AsyncClient(timeout=20,follow_redirects=True,headers={**HEADERS,'Accept':'text/html,application/xhtml+xml,*/*'}) as client:
+                try: items=await listing(client); urls=list(items)
+                except Exception: items={}; urls=await sitemap_links(client)
+                for u in urls[:30]:
+                    if sent>=count: break
+                    target=KNOWN_ALIAS.get(u,u)
+                    if target in seen: continue
+                    checked+=1
+                    try:
+                        r=await client.get(target); r.raise_for_status()
+                        target=normalize(str(r.url)) or target
+                        if target in seen: continue
+                        if not (is_mens(items.get(u,{}).get('category')) or mens_category(r.text)): continue
+                        d=article(r.text,target)
+                        await self.send_article(bot,d,target,test=True)
+                        seen.add(target); sent+=1
+                    except Exception as exc:
+                        errors+=1; log.warning('Official test %s: %s',target,exc)
+            return f'Тест: отправлено {sent}/{count}, проверено {checked}, ошибок {errors}. База антидублей не изменена.'
+
     async def scan(self,client,bot):
         items={}; source='API'
         try: items=await listing(client)
@@ -187,9 +229,7 @@ class Official:
                 target=d.get('url',target)
                 if target!=u and self.e.db.execute("SELECT 1 FROM official_posts WHERE url=? AND state='sent'",(target,)).fetchone():
                     self.e.run("UPDATE official_posts SET state='seen' WHERE url=?",(u,)); continue
-                body=d['body']; excerpt=body[:240].rsplit(' ',1)[0]+'…' if len(body)>240 else body
-                text='<b>'+escape(d['title'][:500])+'</b>\n\n'+('Video inside\n\n' if d['video'] else '')+escape(excerpt)+'\n\n'+escape(target)
-                await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text=text,parse_mode='HTML',disable_web_page_preview=False)
+                await self.send_article(bot,d,target)
                 with self.e.db:
                     self.e.db.execute("UPDATE official_posts SET state='sent' WHERE url IN (?,?)",(u,target))
                     self.e.db.execute("INSERT OR IGNORE INTO official_posts VALUES(?,'sent',NULL)",(target,))
