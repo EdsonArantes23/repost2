@@ -1,0 +1,2 @@
+python-telegram-bot==22.5
+twscrape==0.21.1
