@@ -13,7 +13,7 @@ def links(html):
     soup=BeautifulSoup(html,'html.parser'); result=[]
     for a in soup.select('a[href]'):
         u=urljoin(BASE,a['href']); p=urlsplit(u)
-        if p.hostname=='www.chelseafc.com' and re.match(r'^/en/(?:news/article|video)/[^/]+',p.path):
+        if p.hostname=='www.chelseafc.com' and re.match(r'^/en/(?:news/article|news/gallery|video)/[^/]+',p.path):
             u=BASE+p.path.rstrip('/')
             if u not in result: result.append(u)
     return result
@@ -24,7 +24,7 @@ HEADERS={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537
 
 def normalize(u):
     q=urlsplit(urljoin(BASE,u))
-    if q.hostname=='www.chelseafc.com' and re.fullmatch(r'/en/(?:news/article|video)/[^/]+/?',q.path):
+    if q.hostname=='www.chelseafc.com' and re.fullmatch(r'/en/(?:news/article|news/gallery|video)/[^/]+/?',q.path):
         return BASE+q.path.rstrip('/')
 
 def is_mens(value):
@@ -32,17 +32,23 @@ def is_mens(value):
     if isinstance(value,list): return any(is_mens(v) for v in value)
     return re.sub(r'[^a-z]','',str(value).lower())=='mensteam'
 
-async def listing(client):
-    r=await client.get(API,headers=HEADERS); r.raise_for_status(); data=r.json()
-    if isinstance(data,dict): data=data.get('items',data.get('initialContent',{}).get('items',[]))
-    if not isinstance(data,list) or not data: raise ValueError('Empty news listing')
+def props(soup, name):
+    node=soup.select_one(f'[data-component="{name}"]')
+    return json.loads(node.get('data-props','{}')) if node else {}
+
+def category_items(html):
+    data=props(BeautifulSoup(html,'html.parser'),'NewsListModule')
+    if not is_mens(data.get('title')): raise ValueError('Men’s Team listing not confirmed')
     result={}
-    for item in data:
-        if not isinstance(item,dict): continue
+    for item in data.get('initialContent',{}).get('items',[]):
         u=normalize(item.get('url') or '')
-        if u: result[u]=item
-    if not result: raise ValueError('No valid listing URLs')
+        if u: result[u]={**item,'mens_listing':True}
+    if not result: raise ValueError('Empty Men’s Team listing')
     return result
+
+async def listing(client):
+    r=await client.get(CATEGORY); r.raise_for_status()
+    return category_items(r.text)
 
 KNOWN_ALIAS={BASE+'/en/news/article/chelsea-vs-liverpool-preview-tv-channel-kick-off-time-and-how-to-watch':BASE+'/en/news/article/chelsea-vs-liverpool-preview-tv-channel-kick-off-time-how-to-watch-26-27'}
 
@@ -73,66 +79,49 @@ async def sitemap_links(client):
         else:
             for x,modified in entries:
                 q=urlsplit(x)
-                if re.match(r'^/en/(?:news/article|video)/[^/]+/?$',q.path):
+                if re.match(r'^/en/(?:news/article|news/gallery|video)/[^/]+/?$',q.path):
                     found[BASE+q.path.rstrip('/')]=modified
     if not found: raise ValueError('Sitemap: no article URLs found')
     return sorted(found,key=lambda u:found[u],reverse=True)
 
 def mens_category(html):
     soup=BeautifulSoup(html,'html.parser')
-    for a in soup.select('a[href]'):
-        if urlsplit(urljoin(BASE,a['href'])).path.rstrip('/')=='/en/news/category/mens-team':
-            # Global navigation is not evidence of article category.
-            if a.find_parent(['nav','header','footer']): continue
-            if a.find_parent('article') or a.find_parent(attrs={'class':re.compile('breadcrumb|categor|tag',re.I)}): return True
-    for m in soup.select('meta[property="article:section"],meta[name="article:section"]'):
-        if re.fullmatch(r"men(?:’|'|)s team",m.get('content','').strip(),re.I): return True
-    for script in soup.select('script[type="application/ld+json"]'):
-        try: obj=json.loads(script.get_text())
-        except (ValueError,TypeError): continue
-        def walk(x):
-            if isinstance(x,dict):
-                v=x.get('articleSection',[]); v=v if isinstance(v,list) else [v]
-                if any(re.fullmatch(r"men(?:’|'|)s team",str(y).strip(),re.I) for y in v): return True
-                return any(walk(y) for y in x.values())
-            return isinstance(x,list) and any(walk(y) for y in x)
-        if walk(obj): return True
-    return False
+    h=props(soup,'ArticleHeader').get('articleHeaderDetails',{})
+    v=props(soup,'VideoDetails').get('videoDetail',{})
+    return is_mens(h.get('category')) or any(t.get('url')=='/en/news/tag/men' for t in v.get('tags',[]) if isinstance(t,dict))
 
 def article(html,url):
-    s=BeautifulSoup(html,'html.parser'); data=[]
-    def walk(x):
-        if isinstance(x,dict):
-            if any(t in str(x.get('@type','')) for t in ('Article','VideoObject')): data.append(x)
-            for v in x.values(): walk(v)
-        elif isinstance(x,list):
-            for v in x: walk(v)
-    for script in s.select('script[type="application/ld+json"]'):
-        try: walk(json.loads(script.get_text()))
-        except (ValueError,TypeError): pass
-    def meta(k):
-        t=s.find('meta',attrs={'property':k}) or s.find('meta',attrs={'name':k}); return t.get('content','') if t else ''
-    d=next((x for x in data if 'Article' in str(x.get('@type'))),{})
-    v=next((x for x in data if 'VideoObject' in str(x.get('@type'))),{})
-    h=s.select_one('h1'); title=d.get('headline') or (h.get_text(' ',strip=True) if h else '') or v.get('name') or meta('og:title')
-    video='/en/video/' in url or meta('og:type').startswith('video') or bool(v and not d)
-    root=s.select_one('article') or s.select_one('main')
-    structured=d.get('articleBody') or ''
-    if isinstance(structured,list): structured='\n\n'.join(str(x) for x in structured)
-    if '<p' in str(structured) or '<div' in str(structured):
-        structured=BeautifulSoup(str(structured),'html.parser').get_text('\n',strip=True)
-    blocks=[]
-    if root:
-        for node in root.select('p,h2,h3,h4,li'):
-            if node.find_parent(['nav','footer','header','aside']): continue
-            if node.name=='li' and node.find('p'): continue
-            text=node.get_text(' ',strip=True)
-            if text and text not in blocks: blocks.append(text)
-    rendered='\n\n'.join(blocks)
-    body=max((str(structured),rendered),key=len)
-    desc=v.get('description') or meta('og:description') or d.get('description','')
-    if not title or (not video and not body): raise ValueError('Article content unavailable')
-    return dict(title=str(title),body=str(desc if video else body),description=str(desc),video=video,url=url)
+    s=BeautifulSoup(html,'html.parser')
+    h=props(s,'ArticleHeader').get('articleHeaderDetails',{})
+    v=props(s,'VideoDetails').get('videoDetail',{})
+    video='/en/video/' in url
+    gallery='/en/news/gallery/' in url
+    if props(s,'ArticleLoginOverlay').get('requiresLogin') or v.get('requiresLogin'):
+        raise ValueError('Restricted content')
+    title=(v if video else h).get('title')
+    if not title: raise ValueError('Missing publication header')
+    blocks=[]; images=[]
+    def add_image(img):
+        u=(img or {}).get('file',{}).get('url','')
+        if u.startswith('http://'): u='https://'+u[7:]
+        if urlsplit(u).hostname in ('img.chelseafc.com','res.cloudinary.com') and u not in images: images.append(u)
+    add_image(v.get('image') if video else h.get('header',{}).get('backgroundImage'))
+    if not video:
+        root=s.select_one('.news-gallery-page__body' if gallery else '.news-article-page__body')
+        if not root: raise ValueError('Missing publication body')
+        summary=root.select_one('.news-gallery-page__summary, .news-article-page__summary')
+        if summary: blocks.append(summary.get_text(' ',strip=True))
+        for rich in root.select('contentful-rich-text'):
+            for node in rich.select('p,h2,h3,h4,li,blockquote'):
+                if node.find_parent(['li','blockquote']) or node.find_parent(attrs={'data-component':True}): continue
+                if node.name in ('li','blockquote') and node.find(['p','li']):
+                    text=node.get_text(' ',strip=True)
+                else: text=node.get_text(' ',strip=True)
+                if text and text not in blocks: blocks.append(text)
+        for node in root.select('[data-component="FullWidthImage"]'):
+            add_image(json.loads(node.get('data-props','{}')).get('image'))
+        if not blocks: raise ValueError('Missing publication text')
+    return dict(title=title,body='\n\n'.join(blocks),description=v.get('description',''),video=video,gallery=gallery,images=images,url=url,parser_version=4)
 
 def units(text):
     return len(text.encode('utf-16-le'))//2
@@ -166,7 +155,10 @@ def split_text(text,limit):
 def article_messages(d,target,test=False):
     title=str(d['title'])[:500]
     prefix=('🧪 TEST\n' if test else '')+title
-    body='Video inside' if d.get('video') else str(d.get('body') or d.get('description') or '').strip()
+    body='🎬 Video inside' if d.get('video') else str(d.get('body') or '').strip()
+    if d.get('gallery'): body+='\n\n📷 Photo gallery'
+    if not d.get('video') and os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')!='1':
+        body='📷 Photo gallery' if d.get('gallery') else 'Read the full article on the official website.'
     budget=4096-units(prefix)-units(target)-80
     if budget<100: raise ValueError('Article URL too long')
     chunks=split_text(body,budget) or ['']
@@ -209,7 +201,14 @@ class Official:
     async def send_article(self,bot,d,target,test=False):
         messages=article_messages(d,target,test)
         for message in messages:
-            await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text=message,parse_mode='HTML',disable_web_page_preview=True)
+            await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text=message,parse_mode='HTML',disable_web_page_preview=(message!=messages[-1]))
+        if os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')=='1' and not d.get('video'):
+            from telegram import InputMediaPhoto
+            photos=d.get('images',[])
+            for i in range(0,len(photos),10):
+                batch=photos[i:i+10]
+                if len(batch)==1: await bot.send_photo(chat_id=self.e.chat,message_thread_id=self.thread,photo=batch[0])
+                else: await bot.send_media_group(chat_id=self.e.chat,message_thread_id=self.thread,media=[InputMediaPhoto(x) for x in batch])
 
     async def test_latest(self,bot,count):
         if count not in (1,3,5): raise ValueError('Invalid test count')
@@ -228,7 +227,7 @@ class Official:
                         r=await client.get(target); r.raise_for_status()
                         target=normalize(str(r.url)) or target
                         if target in seen: continue
-                        if not (is_mens(items.get(u,{}).get('category')) or mens_category(r.text)): continue
+                        if not (items.get(u,{}).get('mens_listing') or mens_category(r.text)): continue
                         d=article(r.text,target)
                         await self.send_article(bot,d,target,test=True)
                         seen.add(target); sent+=1
@@ -237,7 +236,7 @@ class Official:
             return f'Тест: отправлено {sent}/{count}, проверено {checked}, ошибок {errors}. База антидублей не изменена.'
 
     async def scan(self,client,bot):
-        items={}; source='API'
+        items={}; source='Men’s Team HTML'
         try: items=await listing(client)
         except Exception as exc:
             log.warning('Official listing unavailable: %s',exc); source='Sitemap'
@@ -258,11 +257,11 @@ class Official:
             try:
                 if target!=u and self.e.db.execute("SELECT 1 FROM official_posts WHERE url=? AND state='sent'",(target,)).fetchone() or ident and self.e.db.execute('SELECT 1 FROM official_ids WHERE id=?',(ident,)).fetchone():
                     self.e.run("UPDATE official_posts SET state='seen' WHERE url=?",(u,)); continue
-                if payload: d=json.loads(payload)
+                if payload and json.loads(payload).get('parser_version')==4: d=json.loads(payload)
                 else:
                     r=await client.get(target); r.raise_for_status()
                     target=normalize(str(r.url)) or target
-                    if not (is_mens(item.get('category')) or mens_category(r.text)):
+                    if not (item.get('mens_listing') or mens_category(r.text)):
                         if item.get('category'):
                             self.e.run("UPDATE official_posts SET state='category_unknown' WHERE url=?",(u,)); continue
                         raise ValueError('Men’s Team category not confirmed')
