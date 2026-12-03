@@ -1,6 +1,7 @@
 import asyncio, json, logging, os, re, time
 from html import escape
 from urllib.parse import urljoin, urlsplit
+import xml.etree.ElementTree as ET
 import httpx
 from bs4 import BeautifulSoup
 
@@ -16,6 +17,60 @@ def links(html):
             u=BASE+p.path.rstrip('/')
             if u not in result: result.append(u)
     return result
+
+SITEMAP=BASE+'/en/sitemap.xml'
+
+def parse_sitemap(raw):
+    root=ET.fromstring(raw)
+    kind=root.tag.rsplit('}',1)[-1]
+    if kind not in ('urlset','sitemapindex'): raise ValueError('Unexpected sitemap XML root: '+kind)
+    entries=[]
+    for item in root:
+        loc=item.find('{*}loc'); modified=item.find('{*}lastmod')
+        if loc is not None and loc.text:
+            u=loc.text.strip(); q=urlsplit(u)
+            if q.scheme=='https' and q.hostname=='www.chelseafc.com':
+                entries.append((u,modified.text if modified is not None and modified.text else ''))
+    return kind,entries
+
+async def sitemap_links(client):
+    pending=[SITEMAP]; visited=set(); found={}
+    while pending:
+        u=pending.pop(0)
+        if u in visited: continue
+        if len(visited)>=40: raise ValueError('Sitemap index exceeds 40 files')
+        visited.add(u)
+        r=await client.get(u); r.raise_for_status()
+        kind,entries=parse_sitemap(r.content)
+        if kind=='sitemapindex': pending.extend(x for x,_ in entries if x not in visited)
+        else:
+            for x,modified in entries:
+                q=urlsplit(x)
+                if re.match(r'^/en/(?:news/article|video)/[^/]+/?$',q.path):
+                    found[BASE+q.path.rstrip('/')]=modified
+    if not found: raise ValueError('Sitemap: no article URLs found')
+    return sorted(found,key=lambda u:found[u],reverse=True)
+
+def mens_category(html):
+    soup=BeautifulSoup(html,'html.parser')
+    for a in soup.select('a[href]'):
+        if urlsplit(urljoin(BASE,a['href'])).path.rstrip('/')=='/en/news/category/mens-team':
+            # Global navigation is not evidence of article category.
+            if a.find_parent(['nav','header','footer']): continue
+            if a.find_parent('article') or a.find_parent(attrs={'class':re.compile('breadcrumb|categor|tag',re.I)}): return True
+    for m in soup.select('meta[property="article:section"],meta[name="article:section"]'):
+        if re.fullmatch(r"men(?:’|'|)s team",m.get('content','').strip(),re.I): return True
+    for script in soup.select('script[type="application/ld+json"]'):
+        try: obj=json.loads(script.get_text())
+        except (ValueError,TypeError): continue
+        def walk(x):
+            if isinstance(x,dict):
+                v=x.get('articleSection',[]); v=v if isinstance(v,list) else [v]
+                if any(re.fullmatch(r"men(?:’|'|)s team",str(y).strip(),re.I) for y in v): return True
+                return any(walk(y) for y in x.values())
+            return isinstance(x,list) and any(walk(y) for y in x)
+        if walk(obj): return True
+    return False
 
 def article(html,url):
     s=BeautifulSoup(html,'html.parser'); data=[]
@@ -65,8 +120,7 @@ class Official:
                 except asyncio.TimeoutError: pass
                 self.wake.clear()
     async def scan(self,client,bot):
-        r=await client.get(CATEGORY); r.raise_for_status(); urls=links(r.text)
-        if not urls: raise ValueError('No article links in HTML; site may require JavaScript')
+        urls=await sitemap_links(client)
         seeded=self.e.db.execute("SELECT 1 FROM settings WHERE key='official_seeded'").fetchone()
         if not seeded:
             with self.e.db:
@@ -79,11 +133,14 @@ class Official:
             try:
                 if row[1]: d=json.loads(row[1])
                 else:
-                    r=await client.get(u); r.raise_for_status(); d=article(r.text,u); self.e.run('UPDATE official_posts SET payload=? WHERE url=?',(json.dumps(d),u))
+                    r=await client.get(u); r.raise_for_status()
+                    if not mens_category(r.text):
+                        self.e.run("UPDATE official_posts SET state='category_unknown' WHERE url=?",(u,)); log.info('Official category not confirmed: %s',u); continue
+                    d=article(r.text,u); self.e.run('UPDATE official_posts SET payload=? WHERE url=?',(json.dumps(d),u))
                 # Publish a short factual preview rather than copying the entire copyrighted article.
                 body=d['body']; excerpt=body[:240].rsplit(' ',1)[0]+'…' if len(body)>240 else body
                 text='<b>'+escape(d['title'][:500])+'</b>\n\n'+('Video inside\n\n' if d['video'] else '')+escape(excerpt)+'\n\n'+escape(u)
                 await bot.send_message(chat_id=self.e.chat,message_thread_id=self.thread,text=text,parse_mode='HTML',disable_web_page_preview=False)
                 self.e.run("UPDATE official_posts SET state='sent' WHERE url=?",(u,))
             except Exception as exc: log.warning('Official article %s: %s',u,exc)
-        self.last=f'Проверено ссылок: {len(urls)} | '+time.strftime('%H:%M:%S UTC',time.gmtime())
+        self.last=f'Sitemap: {len(urls)} ссылок | '+time.strftime('%H:%M:%S UTC',time.gmtime())
