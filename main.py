@@ -221,7 +221,7 @@ class Engine:
     def keyboard(self, page='home'):
         menus={
             'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official')],
-            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread')],
+            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5')],
             'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
             'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
@@ -240,6 +240,16 @@ class Engine:
         if action.startswith('official'):
             c.user_data.pop('panel_action',None)
             c.user_data.pop('confirm',None)
+            if action in ('official_test1','official_test3','official_test5'):
+                await q.message.reply_text('Тестовая отправка в тему '+str(self.official.thread)+'; возможны повторы.')
+                try: result=await self.official.test_latest(c.bot,int(action[-1]))
+                except Exception as exc: result='Ошибка теста: '+str(exc)[:300]
+                await q.message.reply_text(result); return
+            if action in ('official_test1','official_test3','official_test5'):
+                await q.message.reply_text('Тестовая отправка в Latest News началась.')
+                try: result=await self.official.test_latest(c.bot,int(action[-1]))
+                except Exception as exc: result='Ошибка теста: '+str(exc)[:300]
+                await q.message.reply_text(result,reply_markup=self.keyboard('official')); return
             if action=='official_thread':
                 c.user_data['panel_action']='official_thread'
                 await q.message.reply_text('Введите числовой ID темы для официальных новостей (Latest News). Текущий ID: '+str(self.official.thread),reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Отмена',callback_data='official')]])); return
