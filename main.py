@@ -2,8 +2,8 @@ from contextlib import aclosing
 import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
 from html import escape
-from telegram import InputMediaPhoto, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler
+from telegram import BotCommand, BotCommandScopeChat, InputMediaPhoto, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import RetryAfter, TelegramError
 from twscrape import API
 
@@ -46,6 +46,11 @@ class Engine:
         self.api=API(str(self.path/'accounts.db'),raise_when_no_account=True)
         self.lock=asyncio.Lock(); self.tasks=[]; self.wake=asyncio.Event()
         self.seed()
+        self.run('CREATE TABLE IF NOT EXISTS events(ts REAL, kind TEXT, author TEXT, post_id TEXT, detail TEXT)')
+        self.run('CREATE INDEX IF NOT EXISTS events_ts ON events(ts)')
+        for key in ('interval','limit'):
+            row=self.db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+            if row: setattr(self,key,int(row[0]))
         self.run('INSERT OR IGNORE INTO settings VALUES(?,?)',('list_since',str(time.time())))
         if 'sent_at' not in [r[1] for r in self.db.execute('PRAGMA table_info(posts)')]:
             self.run('ALTER TABLE posts ADD COLUMN sent_at REAL')
@@ -69,6 +74,7 @@ class Engine:
     async def start(self,app):
         if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
         await self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies())
+        await app.bot.set_my_commands([BotCommand('start','Панель управления'),BotCommand('status','Состояние'),BotCommand('speed','Скорость доставки'),BotCommand('help','Помощь')],scope=BotCommandScopeChat(self.admin))
         self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot))]
     async def stop(self,app):
         for t in self.tasks: t.cancel()
@@ -82,11 +88,12 @@ class Engine:
                     name=t.user.username.lower()
                     source=self.db.execute('SELECT * FROM sources WHERE name=?',(name,)).fetchone()
                     if t.date.timestamp()<float(self.db.execute("SELECT value FROM settings WHERE key='list_since'").fetchone()[0]): continue
-                    if source and source['kind']=='blocked': continue
+                    if source and source['kind']=='blocked': self.event('blocked',name,t.id); continue
                     text=t.rawContent or ''
+                    if self.db.execute('SELECT 1 FROM posts WHERE id=?',(str(t.id),)).fetchone(): self.event('duplicate',name,t.id); continue
                     if not source or source['kind']!='fan':
                         words=[r[0] for r in self.db.execute('SELECT word FROM words')]
-                        if not any(re.search(r'(?<!\w)'+re.escape(w)+r'(?!\w)',text,re.I) for w in words): continue
+                        if not any(re.search(r'(?<!\w)'+re.escape(w)+r'(?!\w)',text,re.I) for w in words): self.event('filtered',name,t.id); continue
                     media=getattr(t,'media',None)
                     photos=[p.url for p in getattr(media,'photos',[]) or [] if getattr(p,'url',None)]
                     username=t.user.username
@@ -111,7 +118,7 @@ class Engine:
             except Exception as e:
                 self.errors+=1
                 self.due=time.time()+min(1800,self.interval*2**min(self.errors,6))
-                log.warning('X list scan failed: %s',type(e).__name__)
+                log.warning('X list scan failed: %s',type(e).__name__); self.event('error','X','',type(e).__name__)
     async def send(self,bot,p):
         d=json.loads(p['payload']); text=d['text']; target=dict(chat_id=self.chat,message_thread_id=self.thread)
         username=d.get('username') or d['name']
@@ -124,7 +131,7 @@ class Engine:
             if units(s)<=n: return s
             return s.encode('utf-16-le')[:max(0,n-1)*2].decode('utf-16-le',errors='ignore')+'…'
         full=escape(text)+html_suffix
-        if d['photos'] and units(text+suffix)<=1024 and p['attempts']==0:
+        if d['photos'] and units(text+suffix)<=1024 :
             if len(d['photos'])==1: await bot.send_photo(**target,photo=d['photos'][0],caption=full,parse_mode='HTML')
             else: await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=full if i==0 else None,parse_mode='HTML' if i==0 else None) for i,url in enumerate(d['photos'][:10])])
         else:
@@ -140,14 +147,92 @@ class Engine:
                 except TimeoutError: pass
                 continue
             try:
-                await self.send(bot,p); self.run("UPDATE posts SET state='sent',sent_at=? WHERE id=?",(time.time(),p['id']))
+                await self.send(bot,p); self.run("UPDATE posts SET state='sent',sent_at=? WHERE id=?",(time.time(),p['id'])); self.event('sent',json.loads(p['payload'])['name'],p['id'])
             except TelegramError as e:
                 delay=float(e.retry_after)+1 if isinstance(e,RetryAfter) else min(600,5*2**min(p['attempts'],7))
-                self.run('UPDATE posts SET attempts=attempts+1,due=? WHERE id=?',(time.time()+delay,p['id'])); log.warning('Telegram post %s: %s',p['id'],type(e).__name__)
+                self.run('UPDATE posts SET attempts=attempts+1,due=? WHERE id=?',(time.time()+delay,p['id'])); log.warning('Telegram post %s: %s',p['id'],type(e).__name__); self.event('error','Telegram',p['id'],type(e).__name__)
             await asyncio.sleep(.8)
+    @staticmethod
+    def normalize(v):
+        return re.sub(r'^https?://(?:www\.)?(?:x|twitter)\.com/','',v.strip().lower()).split('?')[0].strip('/').lstrip('@')
+    def event(self,kind,author='',post_id='',detail=''):
+        self.run('INSERT INTO events VALUES(?,?,?,?,?)',(time.time(),kind,author,str(post_id),detail))
+    def stats(self,days):
+        rows=self.db.execute("SELECT payload,sent_at-created FROM posts WHERE state='sent' AND sent_at>=?",(time.time()-days*86400,)).fetchall()
+        delays=sorted(max(0,r[1]) for r in rows)
+        return f'📊 За {days} дн. (скользящий период)\nОтправлено: {len(rows)}\nСредняя задержка: '+(f'{sum(delays)/len(delays):.1f} сек.\nМедиана: {delays[len(delays)//2]:.1f} сек.' if delays else 'нет данных')
+    def dashboard(self):
+        counts=dict(self.db.execute('SELECT state,count(*) FROM posts GROUP BY state'))
+        paused=self.db.execute("SELECT 1 FROM settings WHERE key='paused'").fetchone()
+        return self.stats(1)+'\n\n'+f'🔵 BLUECORE | Панель управления\n\nПубликации: {"⏸ Пауза" if paused else "▶️ Активны"}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nОшибок X подряд: {self.errors}\nИнтервал: {self.interval} сек.\nЛимит: {self.limit}\nПоследняя проверка UTC: {time.strftime("%H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"}'
+    def keyboard(self, page='home'):
+        menus={
+            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats')],
+            'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
+            'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
+            'words':[('📋 Список слов','listwords'),('➕ Добавить','addwords'),('➖ Удалить','removemanywords'),('🔍 Проверить фильтр','filtertest')],
+            'publish':[('⏸ Пауза','pause'),('▶️ Возобновить','resume'),('⏱ Интервал','interval'),('📦 Лимит','limit'),('🧪 Тест','test')],
+            'stats':[('Сегодня','stats1'),('7 дней','stats7'),('30 дней','stats30'),('Топ источников','top'),('Скорость','speed')],
+            'journal':[('Публикации','event_sent'),('Фильтр','event_filtered'),('Антидубли','event_duplicate'),('Ошибки','event_error'),('Блокировки','event_blocked')]
+        }
+        items=menus.get(page,menus['home']); rows=[[InlineKeyboardButton(a,callback_data=b) for a,b in items[i:i+2]] for i in range(0,len(items),2)]
+        if page!='home': rows.append([InlineKeyboardButton('◀️ Главное меню',callback_data='home')])
+        return InlineKeyboardMarkup(rows)
+    async def panel(self,u,c):
+        q=u.callback_query
+        if u.effective_user.id!=self.admin or u.effective_chat.type!='private': await q.answer('Нет доступа'); return
+        await q.answer(); action=q.data
+        if action=='confirm':
+            pending=c.user_data.pop('confirm',None)
+            if pending: await self.execute_command(pending[0],[pending[1]],q.message.reply_text,c)
+            return
+        c.user_data.pop('confirm',None)
+        if action in ('home','monitor','sources','words','publish','journal','stats'):
+            c.user_data.pop('panel_action',None)
+            await q.edit_message_text(self.dashboard(),reply_markup=self.keyboard(action)); return
+        if action.startswith('stats') and action[5:].isdigit():
+            await q.message.reply_text(self.stats(int(action[5:]))); return
+        if action=='top':
+            from collections import Counter
+            counts=Counter(json.loads(r[0]).get('name','?') for r in self.db.execute("SELECT payload FROM posts WHERE state='sent' AND sent_at>=?",(time.time()-7*86400,)))
+            await q.message.reply_text('🏆 Топ за 7 дней\n'+'\n'.join(f'@{n}: {v}' for n,v in counts.most_common(20))); return
+        if action.startswith('event_'):
+            rows=self.db.execute('SELECT * FROM events WHERE kind=? ORDER BY ts DESC LIMIT 15',(action[6:],)).fetchall()
+            await q.message.reply_text('\n'.join(f"{time.strftime('%d.%m %H:%M:%S',time.gmtime(r['ts']))} UTC | {r['author']} | {r['post_id']} {r['detail']}" for r in rows) or 'Нет записей'); return
+        if action in ('interval','limit','filtertest'):
+            c.user_data['panel_action']=action
+            await q.message.reply_text('Введите текст для проверки' if action=='filtertest' else 'Введите число: '+('60–3600 секунд' if action=='interval' else '20–200 публикаций')); return
+        if action in ('trust','untrust','block','unblock','addwords','removemanywords'):
+            c.user_data['panel_action']=action
+            await q.message.reply_text('Отправь '+('слова через запятую' if 'words' in action else 'логины или ссылки X, по одному на строку')+'. Для отмены нажми Главное меню.',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('◀️ Главное меню',callback_data='home')]])); return
+        if action=='blockedlist':
+            names=[r[0] for r in self.db.execute("SELECT name FROM sources WHERE kind='blocked' ORDER BY name")]
+            await q.message.reply_text('\n'.join(names) or 'Нет заблокированных источников'); return
+        await self.execute_command(action,[],q.message.reply_text,c)
+    async def panel_input(self,u,c):
+        if u.effective_user.id!=self.admin or u.effective_chat.type!='private': return
+        if u.message.text=='🏠 Главное меню':
+            c.user_data.pop('panel_action',None); await self.execute_command('start',[],u.message.reply_text,c); return
+        action=c.user_data.pop('panel_action',None)
+        if action in ('interval','limit'):
+            try:
+                value=int(u.message.text); lo,hi=(60,3600) if action=='interval' else (20,200)
+                if not lo<=value<=hi: raise ValueError()
+            except ValueError: await u.message.reply_text('Недопустимое число. Откройте настройку снова.'); return
+            setattr(self,action,value); self.run('INSERT OR REPLACE INTO settings VALUES(?,?)',(action,str(value))); await u.message.reply_text('Настройка сохранена.'); return
+        if action=='filtertest':
+            matches=[r[0] for r in self.db.execute('SELECT word FROM words') if re.search(r'(?<!\w)'+re.escape(r[0])+r'(?!\w)',u.message.text,re.I)]
+            await u.message.reply_text('Совпадения: '+(', '.join(matches) or 'нет')); return
+        if action in ('untrust','unblock','removemanywords'):
+            c.user_data['confirm']=(action,u.message.text)
+            await u.message.reply_text('Подтвердите изменение настроек',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Подтвердить',callback_data='confirm'),InlineKeyboardButton('Отмена',callback_data='home')]])); return
+        if action: await self.execute_command(action,[u.message.text],u.message.reply_text,c)
     async def command(self,u,c):
         if not u.effective_user or u.effective_user.id!=self.admin or u.effective_chat.type!='private': return
         cmd=u.message.text.split()[0].split('@')[0][1:].lower(); args=c.args; reply=u.message.reply_text
+        c.user_data.pop('panel_action',None)
+        await self.execute_command(cmd,args,reply,c)
+    async def execute_command(self,cmd,args,reply,c):
         if cmd=='speed':
             delays=[max(0,r[0]) for r in self.db.execute('SELECT sent_at-created FROM posts WHERE sent_at>=?',(time.time()-86400,))]
             if not delays: await reply('Нет замеров за последние 24 часа.'); return
@@ -155,19 +240,21 @@ class Engine:
         if cmd in ('trust','untrust','block','unblock'):
             count=0
             for n in re.split(r'[\s,]+',' '.join(args).lower()):
-                n=n.lstrip('@')
+                n=self.normalize(n)
                 if not re.fullmatch(r'[a-z0-9_]{1,15}',n): continue
                 if cmd in ('trust','block'):
                     self.run('INSERT INTO sources(name,kind,since) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET kind=excluded.kind',(n,'fan' if cmd=='trust' else 'blocked',time.time())); count+=1
                 else: count+=self.run('DELETE FROM sources WHERE name=? AND kind=?',(n,'fan' if cmd=='untrust' else 'blocked')).rowcount
             await reply(f'Изменено: {count}. Состав ленты управляется в X.'); return
-        if cmd in ('start','help'):
+        if cmd=='start':
+            await reply('🔵 BLUECORE',reply_markup=ReplyKeyboardMarkup([['🏠 Главное меню']],resize_keyboard=True)); await reply(self.dashboard(),reply_markup=self.keyboard()); return
+        if cmd=='help':
             await reply('/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock'); return
         if cmd in ('addfan','addmanyfan','addblogger','addmanyblogger','removefan','removeblogger','removemanyblogger'):
-            names=[v.lower().lstrip('@') for v in re.split(r'[\s,]+',' '.join(args)) if v]; count=0
+            names=[self.normalize(v) for v in re.split(r'[\s,]+',' '.join(args)) if v]; count=0
             for n in names:
                 if not re.fullmatch(r'[a-z0-9_]{1,15}',n): continue
-                if cmd.startswith('remove'): count+=self.run('DELETE FROM sources WHERE name=?',(n,)).rowcount
+                if cmd.startswith('remove'): count+=self.run('DELETE FROM sources WHERE name=? AND kind=?',(n,'fan' if 'fan' in cmd else 'blogger')).rowcount
                 else: count+=self.run('INSERT INTO sources(name,kind,since) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET kind=excluded.kind',(n,'fan' if 'fan' in cmd else 'blogger',time.time())).rowcount
             await reply(f'Изменено: {count}. Это настройки фильтрации; состав ленты управляется в X.'); return
         if cmd in ('listfan','listbloggers','listwords'):
@@ -183,7 +270,7 @@ class Engine:
         if cmd=='pause': self.run("INSERT OR REPLACE INTO settings VALUES('paused','1')"); await reply('Публикации приостановлены.'); return
         if cmd=='resume': self.run("DELETE FROM settings WHERE key='paused'"); await reply('Публикации возобновлены.'); return
         if cmd=='test':
-            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.4 — connection test'); await reply('Тест отправлен.')
+            try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.6 — connection test'); await reply('Тест отправлен.')
             except TelegramError as e: await reply(f'Ошибка Telegram: {e}')
             return
         if cmd=='status':
@@ -191,5 +278,5 @@ class Engine:
 
 def main():
     engine=Engine(); app=Application.builder().token(env('BOT_TOKEN')).post_init(engine.start).post_shutdown(engine.stop).build()
-    app.add_handler(CommandHandler('start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords status force pause resume test speed trust untrust block unblock'.split(),engine.command)); app.run_polling(drop_pending_updates=False)
+    app.add_handler(CommandHandler('start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords status force pause resume test speed trust untrust block unblock'.split(),engine.command)); app.add_handler(CallbackQueryHandler(engine.panel)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,engine.panel_input)); app.run_polling(drop_pending_updates=False)
 if __name__=='__main__': main()
