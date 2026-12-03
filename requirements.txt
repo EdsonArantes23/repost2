@@ -1,2 +1,5 @@
 python-telegram-bot==22.5
 twscrape==0.21.1
+
+httpx>=0.27,<1
+beautifulsoup4>=4.12,<5
