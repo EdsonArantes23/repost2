@@ -16,6 +16,17 @@ def env(name):
     if not value: raise RuntimeError(f'Missing environment variable: {name}')
     return value
 
+def x_cookies():
+    cookies = {}
+    for key, name in (('auth_token', 'X_AUTH_TOKEN'), ('ct0', 'X_CT0')):
+        value = env(name).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1].strip()
+        if not value or any(c.isspace() or c in ';:=\"' for c in value) or "'" in value:
+            raise RuntimeError(f'Invalid {name}: enter only the cookie value, without its name')
+        cookies[key] = value
+    return json.dumps(cookies)
+
 class Engine:
     def __init__(self):
         self.admin=int(env('ADMIN_ID')); self.chat=int(env('GROUP_ID')); self.thread=int(env('THREAD_ID'))
@@ -56,7 +67,7 @@ class Engine:
         self.run("INSERT INTO settings VALUES('seeded','1')")
     async def start(self,app):
         if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
-        await self.api.pool.add_account_cookies(env('X_USERNAME'),env('X_COOKIES'))
+        await self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies())
         self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot))]
     async def stop(self,app):
         for t in self.tasks: t.cancel()
