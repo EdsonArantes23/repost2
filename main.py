@@ -6,6 +6,7 @@ from telegram import BotCommand, BotCommandScopeChat, InputMediaPhoto, InlineKey
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import RetryAfter, TelegramError
 from twscrape import API
+from official import Official
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 for name in ('httpx','httpcore','twscrape'):
@@ -79,6 +80,7 @@ class Engine:
         self.run('INSERT OR IGNORE INTO settings VALUES(?,?)',('list_since',str(time.time())))
         if 'sent_at' not in [r[1] for r in self.db.execute('PRAGMA table_info(posts)')]:
             self.run('ALTER TABLE posts ADD COLUMN sent_at REAL')
+        self.official=Official(self)
     def run(self,sql,args=()):
         with self.db: return self.db.execute(sql,args)
     def seed(self):
@@ -100,7 +102,7 @@ class Engine:
         if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
         await self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies())
         await app.bot.set_my_commands([BotCommand('start','Панель управления'),BotCommand('status','Состояние'),BotCommand('speed','Скорость доставки'),BotCommand('help','Помощь')],scope=BotCommandScopeChat(self.admin))
-        self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot))]
+        self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot)),asyncio.create_task(self.official.loop(app.bot))]
     async def stop(self,app):
         for t in self.tasks: t.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True); self.db.close()
@@ -218,7 +220,8 @@ class Engine:
         return self.stats(1)+'\n\n'+f'🔵 BLUECORE | Панель управления\n\nПубликации: {"⏸ Пауза" if paused else "▶️ Активны"}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nОшибок X подряд: {self.errors}\nИнтервал: {self.interval} сек.\nЛимит: {self.limit}\nПоследняя проверка UTC: {time.strftime("%H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"}'
     def keyboard(self, page='home'):
         menus={
-            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads')],
+            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official')],
+            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread')],
             'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
             'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
@@ -234,6 +237,19 @@ class Engine:
         q=u.callback_query
         if u.effective_user.id!=self.admin or u.effective_chat.type!='private': await q.answer('Нет доступа'); return
         await q.answer(); action=q.data
+        if action.startswith('official'):
+            c.user_data.pop('panel_action',None)
+            c.user_data.pop('confirm',None)
+            if action=='official_thread':
+                c.user_data['panel_action']='official_thread'
+                await q.message.reply_text('Введите числовой ID темы для официальных новостей (Latest News). Текущий ID: '+str(self.official.thread),reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Отмена',callback_data='official')]])); return
+            if action=='official_on': self.official.toggle(True)
+            elif action=='official_off': self.official.toggle(False)
+            elif action=='official_check': self.official.wake.set()
+            text='🔵 Официальный сайт\nРежим: '+('Включён' if self.official.enabled() else 'Выключен')+'\nТема Latest News: '+str(self.official.thread)+'\nТема X: '+str(self.thread)+'\n'+self.official.last
+            if q.message.text!=text: await q.edit_message_text(text,reply_markup=self.keyboard('official'))
+            else: await q.message.reply_text('Настройки без изменений.' if action!='official_check' else 'Проверка запланирована.')
+            return
         if action=='ads':
             await q.edit_message_text('🛡 Антиреклама\nРежим: '+self.ad_mode()+'\nНа проверке: '+str(self.db.execute("SELECT count(*) FROM posts WHERE state='ad_review'").fetchone()[0]),reply_markup=self.keyboard('ads')); return
         if action in ('adsoft','admonitor','adoff'):
@@ -281,6 +297,14 @@ class Engine:
         if u.message.text=='🏠 Главное меню':
             c.user_data.pop('panel_action',None); await self.execute_command('start',[],u.message.reply_text,c); return
         action=c.user_data.pop('panel_action',None)
+        if action=='official_thread':
+            try:
+                value=int(u.message.text.strip())
+                self.official.set_thread(value)
+            except ValueError:
+                c.user_data['panel_action']=action
+                await u.message.reply_text('Введите положительный числовой ID темы.'); return
+            await u.message.reply_text(f'Тема Latest News сохранена: {value}. Тема X не изменена: {self.thread}. ID темы и права отправки проверяются при публикации.',reply_markup=self.keyboard('official')); return
         if action in ('interval','limit'):
             try:
                 value=int(u.message.text); lo,hi=(60,3600) if action=='interval' else (20,200)
