@@ -7,7 +7,6 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Mess
 from telegram.error import RetryAfter, TelegramError
 from twscrape import API
 from official import Official
-from live_match import LiveMatch
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 for name in ('httpx','httpcore','twscrape'):
@@ -82,7 +81,6 @@ class Engine:
         if 'sent_at' not in [r[1] for r in self.db.execute('PRAGMA table_info(posts)')]:
             self.run('ALTER TABLE posts ADD COLUMN sent_at REAL')
         self.official=Official(self)
-        self.live=LiveMatch(self)
     def run(self,sql,args=()):
         with self.db: return self.db.execute(sql,args)
     def seed(self):
@@ -104,9 +102,8 @@ class Engine:
         if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
         await self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies())
         await app.bot.set_my_commands([BotCommand('start','Панель управления'),BotCommand('status','Состояние'),BotCommand('speed','Скорость доставки'),BotCommand('help','Помощь')],scope=BotCommandScopeChat(self.admin))
-        self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot)),asyncio.create_task(self.official.loop(app.bot)),asyncio.create_task(self.live.loop(app.bot))]
+        self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot)),asyncio.create_task(self.official.loop(app.bot))]
     async def stop(self,app):
-        if self.live.job: self.tasks.append(self.live.job)
         for t in self.tasks: t.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True); self.db.close()
     async def fetch(self):
@@ -223,7 +220,7 @@ class Engine:
         return self.stats(1)+'\n\n'+f'🔵 BLUECORE | Панель управления\n\nПубликации: {"⏸ Пауза" if paused else "▶️ Активны"}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nОшибок X подряд: {self.errors}\nИнтервал: {self.interval} сек.\nЛимит: {self.limit}\nПоследняя проверка UTC: {time.strftime("%H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"}'
     def keyboard(self, page='home'):
         menus={
-            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official'),('⚽ Live Match','live')],
+            'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official')],
             'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5')],
             'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
@@ -240,9 +237,6 @@ class Engine:
         q=u.callback_query
         if u.effective_user.id!=self.admin or u.effective_chat.type!='private': await q.answer('Нет доступа'); return
         await q.answer(); action=q.data
-        if action.startswith('live'):
-            c.user_data.pop('panel_action',None)
-            await self.live.panel(q,c); return
         if action.startswith('official'):
             c.user_data.pop('panel_action',None)
             c.user_data.pop('confirm',None)
@@ -313,8 +307,6 @@ class Engine:
         if u.message.text=='🏠 Главное меню':
             c.user_data.pop('panel_action',None); await self.execute_command('start',[],u.message.reply_text,c); return
         action=c.user_data.pop('panel_action',None)
-        if action in ('live_thread','live_testthread','live_interval'):
-            await self.live.input(action,u); return
         if action=='official_thread':
             try:
                 value=int(u.message.text.strip())
