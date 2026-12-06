@@ -1,4 +1,5 @@
 from contextlib import aclosing
+from io import BytesIO
 import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
 from html import escape
@@ -237,7 +238,7 @@ class Engine:
     def keyboard(self, page='home'):
         menus={
             'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official')],
-            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5'),('📋 Диагностика','official_diag'),('🧪 Тест темы','official_topic_test')],
+            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5'),('📋 Диагностика','official_diag'),('📥 Диагностика TXT','official_diag_txt'),('🧪 Тест темы','official_topic_test')],
             'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
             'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
@@ -256,6 +257,9 @@ class Engine:
         if action.startswith('official'):
             c.user_data.pop('panel_action',None)
             c.user_data.pop('confirm',None)
+            if action=='official_diag_txt':
+                report=BytesIO(self.official.diagnostic_report().encode('utf-8')); report.name='BLUECORE_Official_diagnostics.txt'
+                await q.message.reply_document(document=report,filename=report.name,caption='Последние 200 событий Official (UTC).'); return
             if action=='official_diag':
                 await q.message.reply_text(self.official.diagnostics(),reply_markup=self.keyboard('official')); return
             if action=='official_topic_test':
@@ -278,7 +282,9 @@ class Engine:
                 await q.message.reply_text('Введите числовой ID темы для официальных новостей (Latest News). Текущий ID: '+str(self.official.thread),reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Отмена',callback_data='official')]])); return
             if action=='official_on': self.official.toggle(True)
             elif action=='official_off': self.official.toggle(False)
-            elif action=='official_check': self.official.wake.set()
+            elif action=='official_check':
+                self.official.wake.set()
+                await q.message.reply_text('Проверка запрошена. '+('Сохраняется защитная пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.official.blocked_until())) if time.time()<self.official.blocked_until() else 'Результат появится в статусе и диагностике после завершения.'),reply_markup=self.keyboard('official')); return
             text=self.official.status()
             if q.message.text!=text: await q.edit_message_text(text,reply_markup=self.keyboard('official'))
             else: await q.message.reply_text('Настройки без изменений.' if action!='official_check' else 'Проверка запланирована.')

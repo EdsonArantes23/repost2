@@ -25,7 +25,7 @@ LATEST=BASE+'/en/news/latest-news'
 CATEGORY_API=BASE+'/en/api/news/listing/5TYvQnKZmE3loixqO6AV85/category'
 RECOVERY_SECONDS=72*3600
 MAX_SITEMAP_CANDIDATES=40
-VERSION='5.0 Official Reliability'
+VERSION='5.1 Official Recovery'
 HEADERS={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36','Accept':'application/json'}
 
 def normalize(u):
@@ -87,7 +87,20 @@ class SourceBlocked(Exception):
     def __init__(self,message,delay=900):
         super().__init__(message); self.delay=delay
 
-class LoginRedirect(Exception): pass
+class LoginRedirect(Exception):
+    def __init__(self,url,target,status):
+        self.url=url; self.target=target; self.status=status
+        super().__init__(f'HTTP {status} {safe_url(url)} -> {safe_url(target)} (login required)')
+
+def safe_url(url):
+    # Never persist redirect query strings, tokens, cookies or headers.
+    p=urlsplit(str(url))
+    return (p.scheme+'://'+(p.hostname or '')+p.path)[:240] if p.hostname else p.path[:240]
+
+def trace_http(client,url,detail):
+    cb=getattr(client,'bluecore_trace',None)
+    if cb: cb('http',safe_url(url),detail)
+
 
 async def public_get(client,url,accept=None):
     # Normal public redirects only; never follow the silent-login endpoint.
@@ -95,7 +108,16 @@ async def public_get(client,url,accept=None):
         p=urlsplit(url)
         if p.scheme!='https' or p.hostname!='www.chelseafc.com' or p.username or p.password:
             raise ValueError('Unexpected source host')
-        r=await client.get(url,follow_redirects=False,headers={'Accept':accept} if accept else None)
+        started=time.monotonic()
+        try:
+            r=await client.get(url,follow_redirects=False,headers={'Accept':accept} if accept else None)
+        except httpx.RequestError as exc:
+            trace_http(client,url,f'{type(exc).__name__}; {int((time.monotonic()-started)*1000)} ms')
+            raise
+        location=r.headers.get('Location','')
+        detail=f'HTTP {r.status_code}; {int((time.monotonic()-started)*1000)} ms; {len(r.content)} bytes; {r.headers.get("Content-Type", "").split(";")[0]}'
+        if location: detail+='; redirect='+safe_url(urljoin(url,location))
+        trace_http(client,url,detail)
         if r.status_code in (401,403,429):
             raw=r.headers.get('Retry-After','')
             try: delay=max(900,int(raw))
@@ -103,12 +125,13 @@ async def public_get(client,url,accept=None):
                 from email.utils import parsedate_to_datetime
                 try: delay=max(900,int(parsedate_to_datetime(raw).timestamp()-time.time()))
                 except (ValueError,TypeError,OverflowError): delay=900
-            raise SourceBlocked(f'Chelsea HTTP {r.status_code}; access/rate limit',delay)
+            raise SourceBlocked(f'Chelsea HTTP {r.status_code}; {safe_url(url)}; access/rate limit',delay)
         if r.status_code in (301,302,303,307,308):
             loc=r.headers.get('Location','')
             target=urljoin(url,loc)
-            if not loc or re.search(r'/(?:account|login|signin|auth)(?:/|$)',urlsplit(target).path,re.I):
-                raise LoginRedirect('Chelsea redirected to login; public article unavailable')
+            if not loc: raise ValueError('Redirect without Location')
+            if re.search(r'/(?:account|login|signin|sign-in|silentlogin|auth|oauth2?|authorize|sso)(?:/|$)',urlsplit(target).path,re.I):
+                raise LoginRedirect(url,target,r.status_code)
             url=target; continue
         r.raise_for_status()
         if len(r.content)>12_000_000: raise ValueError('Source response too large')
@@ -190,7 +213,7 @@ def article(html,url):
     v=props(s,'VideoDetails').get('videoDetail',{})
     video='/en/video/' in url
     gallery='/en/news/gallery/' in url
-    if props(s,'ArticleLoginOverlay').get('requiresLogin') or v.get('requiresLogin'):
+    if props(s,'ArticleLoginOverlay').get('requiresLogin') or h.get('requiresLogin') or v.get('requiresLogin'):
         raise ValueError('Restricted content')
     title=(v if video else h).get('title')
     if not title: raise ValueError('Missing publication header')
@@ -291,6 +314,8 @@ class Official:
         with e.db:
             e.db.execute("UPDATE official_outbox SET state='uncertain',error='Restart during send',updated=? WHERE state='sending'",(time.time(),))
             e.db.execute("UPDATE official_posts SET state='uncertain' WHERE url IN (SELECT url FROM official_outbox WHERE state='uncertain') AND state='pending'")
+        self.last_ok=float(self.setting('official_last_ok','0') or 0)
+        self.last_source=self.setting('official_last_source','—')
         self.log_event('startup','',f'{VERSION}; topic={self.thread}')
 
     def setting(self,key,default=''):
@@ -300,7 +325,7 @@ class Official:
     def log_event(self,kind,url,detail):
         detail=str(detail).replace('\n',' ')[:360]
         self.e.run('INSERT INTO official_log VALUES(?,?,?,?)',(time.time(),kind,url,detail))
-        if kind in ('error','blocked','uncertain','media_error'):
+        if kind in ('error','blocked','uncertain','media_error','route_login'):
             self.last_error=f'{kind}: {detail}'
             log.warning('Official %s %s: %s',kind,url,detail)
         else: log.info('Official %s %s: %s',kind,url,detail)
@@ -336,13 +361,22 @@ class Official:
                 f'Очередь: {active} | отправлено всего: {total}\n'
                 f'Старые непроверенные ссылки вне очереди: {legacy} | неясная доставка: {uncertain}\n'
                 f'Последняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime(self.last_ok)) if self.last_ok else "нет"}\n'
-                f'{self.last}\nПоследняя ошибка: {self.last_error}')
+                f'{self.last}\nПоследняя ошибка: {self.last_error}'
+                + ('\nОбщая пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.blocked_until())) if time.time()<self.blocked_until() else '')
+                + ''.join('\n'+n+': login-пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.route_until(n))) for n in ('category','latest','sitemap') if time.time()<self.route_until(n)))
 
     def diagnostics(self):
         rows=self.e.db.execute('SELECT ts,kind,url,detail FROM official_log ORDER BY rowid DESC LIMIT 12').fetchall()
         uncertain=self.e.db.execute("SELECT url FROM official_posts WHERE state='uncertain' ORDER BY rowid DESC LIMIT 5").fetchall()
         prefix='Неясные отправки (до 5, проверьте наличие в теме):\n'+'\n'.join(r[0] for r in uncertain)+'\n\n' if uncertain else ''
-        return (prefix+'Последние события официального сайта:\n'+'\n'.join(f'{time.strftime("%H:%M:%S",time.gmtime(r[0]))} {r[1]} | {r[2] or "—"}\n{r[3]}' for r in rows))[:3800]
+        return (self.status()+'\n\n'+prefix+'Последние события официального сайта:\n'+'\n'.join(f'{time.strftime("%H:%M:%S",time.gmtime(r[0]))} {r[1]} | {r[2] or "—"}\n{r[3]}' for r in rows))[:3800]
+
+    def diagnostic_report(self):
+        rows=self.e.db.execute('SELECT ts,kind,url,detail FROM official_log ORDER BY rowid DESC LIMIT 200').fetchall()
+        lines=[self.status(),'','UTC | event | public URL | detail']
+        for r in rows:
+            lines.append(f'{time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(r[0]))} | {r[1]} | {r[2] or "—"} | {r[3]}')
+        return '\n'.join(lines)+'\n'
 
     async def loop(self,bot):
         async with httpx.AsyncClient(timeout=httpx.Timeout(15,connect=8),follow_redirects=False,headers={**HEADERS,'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'}) as client:
@@ -358,24 +392,42 @@ class Official:
                 try: await asyncio.wait_for(self.wake.wait(),self.interval)
                 except asyncio.TimeoutError: pass
 
+    def route_until(self,name):
+        return float(self.setting('official_route_until_'+name,'0') or 0)
+
+    def pause_route(self,name,exc):
+        until=max(self.route_until(name),time.time()+900)
+        self.e.run('INSERT OR REPLACE INTO settings VALUES(?,?)',('official_route_until_'+name,str(until)))
+        self.log_event('route_login',safe_url(exc.url),f'{exc}; route {name} paused until {time.strftime("%H:%M:%S UTC",time.gmtime(until))}')
+
     async def discover(self,client,catchup=False):
+        client.bluecore_trace=self.log_event
         if time.time()<self.blocked_until():
             raise SourceBlocked('Пауза после ограничения доступа',int(self.blocked_until()-time.time()))
-        result={}; errors=[]
-        for name,fn in [('Men’s Team HTML',listing),('Men’s Team API',category_api),('Latest News (Men’s Team filter)',latest_listing)]:
+        result={}; errors=[]; restricted=set()
+        # Category HTML and its own API are one route. If login is required,
+        # do not request the API as a way to obtain that gated listing.
+        routes=[('category','Men’s Team HTML',listing),('category','Men’s Team API',category_api),('latest','Latest News (Men’s Team filter)',latest_listing)]
+        for group,name,fn in routes:
+            if time.time()<self.route_until(group):
+                restricted.add(group); continue
             try:
                 result=await fn(client)
                 self.last_source=name
+                self.log_event('source_ok','',f'{name}: {len(result)} confirmed public items')
                 break
             except SourceBlocked: raise
-            except LoginRedirect:
-                # Do not try another route to get around a login restriction on the listing.
-                raise SourceBlocked('Listing redirected to login',900)
+            except LoginRedirect as exc:
+                self.pause_route(group,exc); restricted.add(group)
+                errors.append(f'{name}: login required')
+                # Independently published Latest News is a public listing of its own.
+                # Do not follow login redirects or retrieve any gated article.
+                continue
             except Exception as exc:
-                errors.append(f'{name}: {type(exc).__name__}: {str(exc)[:110]}')
+                detail=f'{name}: {type(exc).__name__}: {str(exc)[:110]}'
+                errors.append(detail); self.log_event('source_error','',detail)
         if result:
             if errors: self.log_event('fallback','', '; '.join(errors))
-            # Additional public pages only after startup or a long gap; no crawl of thousands of old posts.
             if catchup and self.last_source=='Men’s Team HTML':
                 for page in (2,3):
                     try:
@@ -384,17 +436,27 @@ class Official:
                         result.update({u:{**d,'catchup':True} for u,d in extra.items() if u not in result})
                     except SourceBlocked as exc:
                         self.block(exc); break
-                    except LoginRedirect:
-                        self.block(SourceBlocked('Category pagination redirected to login',900)); break
+                    except LoginRedirect as exc:
+                        self.pause_route('category',exc); break
                     except Exception as exc:
                         self.log_event('fallback','',f'Page {page}: {type(exc).__name__}: {str(exc)[:120]}'); break
             return result
-        # Last resort: at most 40 URLs modified in last 72h, not all sitemap entries.
-        # Article publication date and men's category must be verified before sending.
+        # Two independent login redirects indicate a likely site-wide restriction.
+        # Do not continue to other URLs in that situation.
+        if restricted=={'category','latest'}:
+            until=min(self.route_until('category'),self.route_until('latest'))
+            raise SourceBlocked('Both official listings require login; no public listing available',max(1,int(until-time.time())))
+        # Public sitemap is an independently published index. Only recent URLs
+        # with a separately accessible public article and verified category qualify.
+        if time.time()<self.route_until('sitemap'):
+            raise ValueError('; '.join(errors)+'; sitemap login cooldown')
         if self.last_sitemap and time.time()-self.last_sitemap<1800:
             raise ValueError('; '.join(errors)+'; sitemap cooldown')
         self.last_sitemap=time.time()
-        urls=await sitemap_links(client)
+        try: urls=await sitemap_links(client)
+        except LoginRedirect as exc:
+            self.pause_route('sitemap',exc)
+            raise SourceBlocked('Public sitemap requires login',900) from exc
         self.last_source='Recent sitemap (verified articles only)'
         self.log_event('fallback','', '; '.join(errors))
         return {u:{'sitemap':True} for u in urls}
@@ -473,6 +535,10 @@ class Official:
 
     async def prepare(self,client,u,item):
         target=KNOWN_ALIAS.get(u,u)
+        # Never request a publication which the public listing explicitly marks as restricted.
+        if item.get('mens_listing') and (item.get('requiresLogin') is True or item.get('isPremiumContent') is True):
+            self.log_event('article_login',target,'Public listing marks content as restricted; headline/link only')
+            return self.link_data(item,target)
         # Link-only mode needs no article fetch at all when the category listing is verified.
         if item.get('mens_listing') and (os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')!='1' or time.time()<self.blocked_until()):
             # Catch-up pages may contain old posts. Check age when possible before auto-posting.
@@ -490,6 +556,12 @@ class Official:
                 if published is None or published<time.time()-RECOVERY_SECONDS or published>time.time()+3600:
                     self.mark(u,'expired'); return None
             return d
+        except LoginRedirect as exc:
+            self.log_event('article_login',target,str(exc))
+            if item.get('mens_listing') and not item.get('catchup'):
+                return self.link_data(item,target)
+            self.mark(u,'category_unknown')
+            return None
         except SourceBlocked as exc:
             self.block(exc)
             if item.get('mens_listing') and not item.get('catchup'):
@@ -541,7 +613,7 @@ class Official:
                     checked+=1
                     try:
                         # Test must never change official_posts or dedup state.
-                        if item.get('mens_listing') and os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')!='1':
+                        if item.get('mens_listing') and (os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')!='1' or item.get('requiresLogin') is True or item.get('isPremiumContent') is True):
                             d=self.link_data(item,target)
                         else:
                             try:
@@ -618,6 +690,7 @@ class Official:
         return True
 
     async def scan(self,client,bot):
+        client.bluecore_trace=self.log_event
         if not self.valid_topic(): self.last='Укажите отдельную тему Latest News (не тему X)'; return
         source_error=''; items={}; initialized=True
         if time.time()>=self.blocked_until():
@@ -626,6 +699,10 @@ class Official:
                 if items:
                     initialized=self.register(items)
                     self.last_discovery=time.time(); self.last_ok=self.last_discovery
+                    with self.e.db:
+                        self.e.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('official_last_ok',str(self.last_ok)))
+                        self.e.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('official_last_source',self.last_source))
+                    self.last_error='—'
                     self.log_event('discovery','',f'{self.last_source}: {len(items)} links')
                 else: source_error='Свежих подтверждённых ссылок нет'
             except SourceBlocked as exc: self.block(exc); source_error=str(exc)

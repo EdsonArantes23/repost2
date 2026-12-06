@@ -154,6 +154,55 @@ class TestOfficial(unittest.IsolatedAsyncioTestCase):
         for m in ms: self.assertLessEqual(o.units(unescape(m.replace('<b>','').replace('</b>',''))),4096)
         self.assertIn(o.BASE+'/en/news/article/test',ms[-1]);self.assertNotIn(o.BASE+'/en/news/article/test',ms[0])
 
+class RecoveryTests(TestOfficial):
+    # Inherit the fixture setup, but run just the added recovery tests (see suite below).
+    async def test_login_listing_public_latest(self):
+        requests=[]; red=(302,{'Location':'/en/account/silentlogin?token=SECRET_TEST'},'')
+        async with client({o.CATEGORY:red,o.LATEST:listing([item('fresh'),item('women',category="Women's Team")],title='Latest')},requests) as c:
+            await self.o.scan(c,self.bot);await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY,o.LATEST,o.LATEST]);self.assertEqual(len(self.bot.calls),1)
+        self.assertEqual(self.o.last_source,'Latest News (Men’s Team filter)');self.assertEqual(self.o.blocked_until(),0)
+        self.assertNotIn('SECRET_TEST',self.o.diagnostics());self.assertIn('HTTP 302',self.o.diagnostics())
+    async def test_two_login_gates_stop(self):
+        requests=[];red=(302,{'Location':'/en/account/silentlogin'},'')
+        async with client({o.CATEGORY:red,o.LATEST:red},requests) as c:
+            await self.o.scan(c,self.bot);await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY,o.LATEST]);self.assertFalse(self.bot.calls);self.assertGreater(self.o.blocked_until(),time.time())
+    async def test_route_cooldown_persists_restart_and_recovers(self):
+        requests=[];red=(302,{'Location':'/en/account/silentlogin'},'')
+        async with client({o.CATEGORY:red,o.LATEST:listing([item('one')],title='Latest')},requests) as c: await self.o.scan(c,self.bot)
+        self.o=o.Official(self.e);self.assertGreater(self.o.route_until('category'),time.time());self.assertGreater(self.o.last_ok,0)
+        self.e.run("UPDATE settings SET value='0' WHERE key='official_route_until_category'");self.o.last_discovery=time.time()
+        async with client({o.CATEGORY:listing([item('two'),item('one')])},requests) as c: await self.o.scan(c,self.bot)
+        self.assertEqual(len(self.bot.calls),2);self.assertEqual(self.o.last_source,'Men’s Team HTML')
+    async def test_login_category_and_public_sitemap(self):
+        requests=[];red=(302,{'Location':'/en/account/silentlogin'},'');u=o.BASE+item('fresh')['url'];date=datetime.now(timezone.utc).isoformat();xml=f'<urlset><url><loc>{u}</loc><lastmod>{date}</lastmod></url></urlset>'
+        async with client({o.CATEGORY:red,o.LATEST:(503,{},''),o.SITEMAP:xml,u:article('Fresh')},requests) as c: await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY,o.LATEST,o.SITEMAP,u]);self.assertEqual(len(self.bot.calls),1)
+    async def test_sitemap_login_article_not_sent_or_repeated(self):
+        requests=[];u=o.BASE+item('fresh')['url'];date=datetime.now(timezone.utc).isoformat();xml=f'<urlset><url><loc>{u}</loc><lastmod>{date}</lastmod></url></urlset>'
+        async with client({o.SITEMAP:xml,u:(302,{'Location':'/en/account/silentlogin'},'')},requests) as c: await self.o.scan(c,self.bot);await self.o.scan(c,self.bot)
+        self.assertFalse(self.bot.calls);self.assertEqual(requests.count(u),1);self.assertEqual(self.state(u),'category_unknown')
+    async def test_known_gated_article_not_requested(self):
+        os.environ['OFFICIAL_REPUBLISH_AUTHORIZED']='1'; requests=[]; row={**item('premium'),'requiresLogin':True}
+        async with client({o.CATEGORY:listing([row])},requests) as c: await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY]);self.assertEqual(len(self.bot.calls),1);self.assertFalse(self.bot.photos)
+    async def test_diagnostic_report_redacts_redirect_query(self):
+        async with client({o.CATEGORY:(302,{'Location':'/en/account/silentlogin?token=SECRET_TOKEN'},''),o.LATEST:listing([item('fresh')],title='Latest')}) as c: await self.o.scan(c,self.bot)
+        report=self.o.diagnostic_report();self.assertIn('HTTP 302',report);self.assertIn('/en/account/silentlogin',report);self.assertNotIn('SECRET_TOKEN',report)
+    async def test_explicit_403_stops_all(self):
+        requests=[]
+        async with client({o.CATEGORY:(403,{},'Forbidden'),o.LATEST:listing([item('fresh')],title='Latest')},requests) as c: await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY]);self.assertFalse(self.bot.calls);self.assertGreater(self.o.blocked_until(),time.time())
+    async def test_article_login_public_headline_only_with_permission(self):
+        os.environ['OFFICIAL_REPUBLISH_AUTHORIZED']='1';u=o.BASE+item('fresh')['url']
+        await self.scan([item('fresh')],extra={u:(302,{'Location':'/en/account/silentlogin?secret=hidden'},'')})
+        self.assertEqual(len(self.bot.calls),1);self.assertIn('Read the full article',self.bot.calls[0]['text']);self.assertFalse(self.bot.photos);self.assertNotIn('secret=hidden',self.o.diagnostics())
+
+# Avoid running the inherited base tests a second time.
+for _name in dir(TestOfficial):
+    if _name.startswith('test_') and _name not in RecoveryTests.__dict__: setattr(RecoveryTests,_name,None)
+
 class ArchiveTests(unittest.TestCase):
     def setUp(self): self.root=Path(os.environ.get('CHELSEA_FIXTURE_DIR','/mnt/data'))
     def find(self,pattern):
