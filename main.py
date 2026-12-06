@@ -56,7 +56,7 @@ class Engine:
     def __init__(self):
         self.admin=int(env('ADMIN_ID')); self.chat=int(env('GROUP_ID')); self.thread=int(env('THREAD_ID'))
         self.interval=max(15,int(os.getenv('CHECK_INTERVAL','30')))
-        self.list_id=int(env('X_LIST_ID'))
+        self.list_id=int(os.getenv('X_LIST_ID','0') or '0')
         self.limit=max(20,int(os.getenv('LIST_LIMIT','100')))
         self.due=0; self.errors=0; self.last_ok=0; self.last_count=0
         self.poll_wake=asyncio.Event()
@@ -67,7 +67,7 @@ class Engine:
         CREATE TABLE IF NOT EXISTS words(word TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, payload TEXT, state TEXT, attempts INTEGER DEFAULT 0, due REAL DEFAULT 0, created REAL);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);''')
-        self.api=API(str(self.path/'accounts.db'),raise_when_no_account=True)
+        self.api=None
         self.lock=asyncio.Lock(); self.tasks=[]; self.wake=asyncio.Event()
         self.seed()
         self.run('CREATE TABLE IF NOT EXISTS ad_review(id TEXT PRIMARY KEY, original TEXT NOT NULL, proposed TEXT, reason TEXT, decision TEXT, ts REAL)')
@@ -99,10 +99,26 @@ class Engine:
             if w.strip(): self.run('INSERT OR IGNORE INTO words VALUES(?)',(w.strip().lower(),))
         self.run("INSERT INTO settings VALUES('seeded','1')")
     async def start(self,app):
-        if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
-        await self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies())
-        await app.bot.set_my_commands([BotCommand('start','Панель управления'),BotCommand('status','Состояние'),BotCommand('speed','Скорость доставки'),BotCommand('help','Помощь')],scope=BotCommandScopeChat(self.admin))
-        self.tasks=[asyncio.create_task(self.poll()),asyncio.create_task(self.publish(app.bot)),asyncio.create_task(self.official.loop(app.bot))]
+        # Official news is independent of X authorization and startup failures.
+        self.tasks=[asyncio.create_task(self.official.loop(app.bot)),asyncio.create_task(self.start_x(app.bot))]
+        try:
+            await app.bot.set_my_commands([BotCommand('start','Панель управления'),BotCommand('status','Состояние'),BotCommand('speed','Скорость доставки'),BotCommand('help','Помощь')],scope=BotCommandScopeChat(self.admin))
+        except TelegramError as exc:
+            log.warning('Admin command setup failed: %s',type(exc).__name__)
+    async def start_x(self,bot):
+        while True:
+            try:
+                if not self.list_id: raise RuntimeError('Missing X_LIST_ID')
+                if self.api is None: self.api=API(str(self.path/'accounts.db'),raise_when_no_account=True)
+                if not callable(getattr(self.api,'list_timeline',None)): raise RuntimeError('Installed twscrape lacks list_timeline')
+                await asyncio.wait_for(self.api.pool.add_account_cookies(env('X_USERNAME').strip().lstrip('@'), x_cookies()),60)
+                break
+            except asyncio.CancelledError: raise
+            except Exception as exc:
+                self.errors+=1
+                log.warning('X startup failed: %s; official news remains independent; retry in 300s',type(exc).__name__)
+                await asyncio.sleep(300)
+        await asyncio.gather(self.poll(),self.publish(bot))
     async def stop(self,app):
         for t in self.tasks: t.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True); self.db.close()
@@ -221,7 +237,7 @@ class Engine:
     def keyboard(self, page='home'):
         menus={
             'home': [('📡 Мониторинг','monitor'),('👥 Источники','sources'),('🔎 Ключевые слова','words'),('⚙️ Настройки','publish'),('📋 Журнал','journal'),('📊 Статистика','stats'),('🛡 Антиреклама','ads'),('🔵 Официальный сайт','official')],
-            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5')],
+            'official':[('Включить','official_on'),('Выключить','official_off'),('Проверить сейчас','official_check'),('📌 Тема Latest News','official_thread'),('🧪 Тест 1 новости','official_test1'),('🧪 Тест 3 новостей','official_test3'),('🧪 Тест 5 новостей','official_test5'),('📋 Диагностика','official_diag'),('🧪 Тест темы','official_topic_test')],
             'ads':[('На проверке','adlist'),('Мягкий режим','adsoft'),('Наблюдение','admonitor'),('Выключить','adoff'),('Журнал очистки','event_ad_clean'),('Журнал подозрений','event_ad_review')],
             'monitor':[('📊 Статус','status'),('⚡ Скорость','speed'),('🔄 Проверить X','force'),('🧪 Тест Telegram','test')],
             'sources':[('⭐ Доверенные','listfan'),('📰 Общие','listbloggers'),('🚫 Заблокированные','blockedlist'),('➕ Доверять','trust'),('➖ Вернуть фильтр','untrust'),('🚫 Блокировать','block'),('🔓 Разблокировать','unblock')],
@@ -240,13 +256,20 @@ class Engine:
         if action.startswith('official'):
             c.user_data.pop('panel_action',None)
             c.user_data.pop('confirm',None)
+            if action=='official_diag':
+                await q.message.reply_text(self.official.diagnostics(),reply_markup=self.keyboard('official')); return
+            if action=='official_topic_test':
+                if not self.official.valid_topic():
+                    await q.message.reply_text('Сначала укажите отдельную тему Latest News.'); return
+                try:
+                    await c.bot.send_message(chat_id=self.chat,message_thread_id=self.official.thread,text='🔵 BLUECORE Official — connection test')
+                    result=f'Тест Telegram: OK, тема {self.official.thread}.'
+                except Exception as exc:
+                    result=f'Ошибка Telegram: {type(exc).__name__}: {str(exc)[:240]}'
+                    self.official.log_event('error','',result)
+                await q.message.reply_text(result,reply_markup=self.keyboard('official')); return
             if action in ('official_test1','official_test3','official_test5'):
                 await q.message.reply_text('Тестовая отправка в тему '+str(self.official.thread)+'; возможны повторы.')
-                try: result=await self.official.test_latest(c.bot,int(action[-1]))
-                except Exception as exc: result='Ошибка теста: '+str(exc)[:300]
-                await q.message.reply_text(result); return
-            if action in ('official_test1','official_test3','official_test5'):
-                await q.message.reply_text('Тестовая отправка в Latest News началась.')
                 try: result=await self.official.test_latest(c.bot,int(action[-1]))
                 except Exception as exc: result='Ошибка теста: '+str(exc)[:300]
                 await q.message.reply_text(result,reply_markup=self.keyboard('official')); return
@@ -256,7 +279,7 @@ class Engine:
             if action=='official_on': self.official.toggle(True)
             elif action=='official_off': self.official.toggle(False)
             elif action=='official_check': self.official.wake.set()
-            text='🔵 Официальный сайт\nРежим: '+('Включён' if self.official.enabled() else 'Выключен')+'\nТема Latest News: '+str(self.official.thread)+'\nТема X: '+str(self.thread)+'\n'+self.official.last
+            text=self.official.status()
             if q.message.text!=text: await q.edit_message_text(text,reply_markup=self.keyboard('official'))
             else: await q.message.reply_text('Настройки без изменений.' if action!='official_check' else 'Проверка запланирована.')
             return
@@ -313,7 +336,7 @@ class Engine:
                 self.official.set_thread(value)
             except ValueError:
                 c.user_data['panel_action']=action
-                await u.message.reply_text('Введите положительный числовой ID темы.'); return
+                await u.message.reply_text('Введите положительный ID отдельной темы, не темы X.'); return
             await u.message.reply_text(f'Тема Latest News сохранена: {value}. Тема X не изменена: {self.thread}. ID темы и права отправки проверяются при публикации.',reply_markup=self.keyboard('official')); return
         if action in ('interval','limit'):
             try:
