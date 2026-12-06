@@ -66,7 +66,7 @@ def client(routes,requests=None):
 
 class TestOfficial(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.env=patch.dict(os.environ,{'OFFICIAL_REPUBLISH_AUTHORIZED':'0'},clear=False); self.env.start()
+        self.env=patch.dict(os.environ,{'OFFICIAL_REPUBLISH_AUTHORIZED':'0','OFFICIAL_CATCHUP_PAGES':'0'},clear=False); self.env.start()
         self.telegram=patch.dict(sys.modules,{'telegram':types.SimpleNamespace(InputMediaPhoto=InputMediaPhoto)});self.telegram.start()
         self.e=Engine(); self.o=o.Official(self.e); self.o.last_discovery=time.time(); self.bot=Bot()
         self.e.run("INSERT INTO settings VALUES('official_seeded','1')")
@@ -140,7 +140,7 @@ class TestOfficial(unittest.IsolatedAsyncioTestCase):
     async def test_current_page_validation(self):
         with self.assertRaises(ValueError): o.category_items(listing([item()],3),expected_page=1)
     async def test_catchup_old_does_not_post(self):
-        self.o.last_discovery=0;i=item('fresh');j=item('old');u=o.BASE+j['url'];routes={o.CATEGORY:listing([i]),o.CATEGORY+'?page=2':listing([j],2),o.CATEGORY+'?page=3':listing([j],3),u:article(date='2020-01-01')}
+        os.environ['OFFICIAL_CATCHUP_PAGES']='1';self.o.last_discovery=0;i=item('fresh');j=item('old');u=o.BASE+j['url'];routes={o.CATEGORY:listing([i]),o.CATEGORY+'?page=2':listing([j],2),o.CATEGORY+'?page=3':listing([j],3),u:article(date='2020-01-01')}
         async with client(routes) as c:await self.o.scan(c,self.bot)
         self.assertEqual(len(self.bot.calls),1);self.assertEqual(self.state(u),'expired')
     async def test_retry_after_respected(self):
@@ -198,6 +198,31 @@ class RecoveryTests(TestOfficial):
         os.environ['OFFICIAL_REPUBLISH_AUTHORIZED']='1';u=o.BASE+item('fresh')['url']
         await self.scan([item('fresh')],extra={u:(302,{'Location':'/en/account/silentlogin?secret=hidden'},'')})
         self.assertEqual(len(self.bot.calls),1);self.assertIn('Read the full article',self.bot.calls[0]['text']);self.assertFalse(self.bot.photos);self.assertNotIn('secret=hidden',self.o.diagnostics())
+
+    async def test_default_first_page_only_even_after_restart(self):
+        requests=[];self.o.last_discovery=0
+        red=(302,{'Location':'/en/account/silentlogin'},'')
+        async with client({o.CATEGORY:listing([item('fresh')]),o.CATEGORY+'?page=2':red},requests) as c:
+            await self.o.scan(c,self.bot)
+            self.o=o.Official(self.e)
+            await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY,o.CATEGORY]);self.assertEqual(len(self.bot.calls),1)
+        self.assertEqual(self.state(o.BASE+item('fresh')['url']),'sent')
+    async def test_optional_pagination_login_does_not_pause_first_page(self):
+        os.environ['OFFICIAL_CATCHUP_PAGES']='1';self.o.last_discovery=0;requests=[]
+        red=(302,{'Location':'/en/account/silentlogin'},'')
+        async with client({o.CATEGORY:listing([item('fresh')]),o.CATEGORY+'?page=2':red},requests) as c:
+            await self.o.scan(c,self.bot)
+            self.o=o.Official(self.e);await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY,o.CATEGORY+'?page=2',o.CATEGORY]);self.assertEqual(len(self.bot.calls),1)
+        self.assertGreater(self.o.route_until('pagination'),time.time());self.assertEqual(self.o.route_until('category'),0)
+    async def test_legacy_global_pause_expires_then_first_page_works(self):
+        self.e.run("INSERT OR REPLACE INTO settings VALUES('official_blocked_until',?)",(str(time.time()+60),));requests=[]
+        async with client({o.CATEGORY:listing([item('fresh')])},requests) as c:
+            await self.o.scan(c,self.bot);self.assertEqual(requests,[])
+            self.e.run("UPDATE settings SET value='0' WHERE key='official_blocked_until'")
+            await self.o.scan(c,self.bot)
+        self.assertEqual(requests,[o.CATEGORY]);self.assertEqual(len(self.bot.calls),1)
 
 # Avoid running the inherited base tests a second time.
 for _name in dir(TestOfficial):

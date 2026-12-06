@@ -25,7 +25,7 @@ LATEST=BASE+'/en/news/latest-news'
 CATEGORY_API=BASE+'/en/api/news/listing/5TYvQnKZmE3loixqO6AV85/category'
 RECOVERY_SECONDS=72*3600
 MAX_SITEMAP_CANDIDATES=40
-VERSION='5.1 Official Recovery'
+VERSION='5.2 First Page Reliability'
 HEADERS={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36','Accept':'application/json'}
 
 def normalize(u):
@@ -363,7 +363,7 @@ class Official:
                 f'Последняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime(self.last_ok)) if self.last_ok else "нет"}\n'
                 f'{self.last}\nПоследняя ошибка: {self.last_error}'
                 + ('\nОбщая пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.blocked_until())) if time.time()<self.blocked_until() else '')
-                + ''.join('\n'+n+': login-пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.route_until(n))) for n in ('category','latest','sitemap') if time.time()<self.route_until(n)))
+                + ''.join('\n'+n+': login-пауза до '+time.strftime('%H:%M:%S UTC',time.gmtime(self.route_until(n))) for n in ('category','pagination','latest','sitemap') if time.time()<self.route_until(n)))
 
     def diagnostics(self):
         rows=self.e.db.execute('SELECT ts,kind,url,detail FROM official_log ORDER BY rowid DESC LIMIT 12').fetchall()
@@ -428,7 +428,9 @@ class Official:
                 errors.append(detail); self.log_event('source_error','',detail)
         if result:
             if errors: self.log_event('fallback','', '; '.join(errors))
-            if catchup and self.last_source=='Men’s Team HTML':
+            # Page 1 is sufficient for normal polling. Optional historical pagination
+            # is disabled by default and has an independent cooldown.
+            if catchup and os.getenv('OFFICIAL_CATCHUP_PAGES','0')=='1' and self.last_source=='Men’s Team HTML' and time.time()>=self.route_until('pagination'):
                 for page in (2,3):
                     try:
                         extra=await listing(client,page)
@@ -437,7 +439,7 @@ class Official:
                     except SourceBlocked as exc:
                         self.block(exc); break
                     except LoginRedirect as exc:
-                        self.pause_route('category',exc); break
+                        self.pause_route('pagination',exc); break
                     except Exception as exc:
                         self.log_event('fallback','',f'Page {page}: {type(exc).__name__}: {str(exc)[:120]}'); break
             return result
@@ -710,7 +712,9 @@ class Official:
                 source_error=f'{type(exc).__name__}: {str(exc)[:210]}'
                 self.log_event('error','',source_error)
         else: source_error='Пауза после ограничения доступа Chelsea'
-        if not initialized: return
+        if not initialized:
+            self.log_event('seeded','',f'Initial baseline: {len(items)} public items; existing headlines not broadcast')
+            return
         # Only candidates rediscovered by the new bounded scanner, not the legacy sitemap queue.
         db=self.e.db; now=time.time()
         with db:
