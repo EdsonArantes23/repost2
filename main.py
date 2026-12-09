@@ -184,8 +184,8 @@ class Engine:
         username=d.get('username') or d['name']
         display_name=d.get('display_name') or username
         profile=f'https://x.com/{username}'
-        suffix=f"\n\n𝕏 {display_name} · 🔗 Original post"
-        html_suffix=f"\n\n<a href=\"{escape(profile, quote=True)}\">𝕏 <b>{escape(display_name)}</b></a> · <a href=\"{escape(d['url'], quote=True)}\">🔗 Original post</a>"
+        suffix=f"\n\n𝕏 {display_name} · 🔗 Original post\n\u2800"
+        html_suffix=f"\n\n<a href=\"{escape(profile, quote=True)}\">𝕏 <b>{escape(display_name)}</b></a> · <a href=\"{escape(d['url'], quote=True)}\">🔗 Original post</a>\n\u2800"
         def units(s): return len(s.encode('utf-16-le'))//2
         def clip(s,n):
             if units(s)<=n: return s
