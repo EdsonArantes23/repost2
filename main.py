@@ -3,6 +3,7 @@ from io import BytesIO
 import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
 from html import escape
+from urllib.parse import urlsplit
 from telegram import BotCommand, BotCommandScopeChat, InputMediaPhoto, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 from telegram.error import RetryAfter, TelegramError
@@ -52,6 +53,72 @@ def antiads(text, name=''):
     if prefix and separate and safe_tail and not unsafe and len(prefix.split())>=6:
         return 'clean',prefix,'Отдельный рекламный блок в конце'
     return 'review',text,'Рекламные признаки; безопасная граница не найдена'
+
+# Remove only short URLs positively associated with photos included in this post.
+_TCO = re.compile(r'(?<![\w/=?&])https?://t\.co/[A-Za-z0-9]+(?![A-Za-z0-9_/?#=&%-])', re.I)
+
+
+def _field(obj, *names):
+    for name in names:
+        value = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if value:
+            return value
+    return None
+
+
+def photo_short_links(tweet, photos):
+    """Use X media metadata; never guess from URL position or resolve redirects."""
+    media = getattr(tweet, 'media', None)
+    selected = list(photos[:10])
+    if not selected:
+        return []
+    candidates = set()
+    protected = set()
+    for photo in getattr(media, 'photos', []) or []:
+        if getattr(photo, 'url', None) not in selected:
+            continue
+        for key in ('shortUrl', 'shortURL', 'short_url', 'urlShort', 'url_short', 'tcourl', 'tcoUrl', 'tco_url'):
+            short = _field(photo, key)
+            if isinstance(short, str) and _TCO.fullmatch(short):
+                candidates.add(short)
+    for link in getattr(tweet, 'links', []) or []:
+        short = _field(link, 'tcourl', 'tcoUrl', 'tco_url', 'shortUrl', 'short_url')
+        expanded = _field(link, 'expandedUrl', 'expanded_url', 'url')
+        if not isinstance(short, str) or not _TCO.fullmatch(short):
+            continue
+        if not isinstance(expanded, str):
+            continue
+        try:
+            parsed = urlsplit(expanded)
+            path = re.fullmatch(r'/[^/]+/status/(\d+)/photo/([1-9]\d*)/?', parsed.path)
+            own_photo = (parsed.scheme in ('http', 'https') and parsed.hostname in
+                         ('x.com', 'www.x.com', 'twitter.com', 'www.twitter.com') and
+                         path and path[1] == str(tweet.id) and int(path[2]) <= len(selected))
+        except ValueError:
+            own_photo = False
+        if own_photo or expanded in selected:
+            candidates.add(short)
+        else:
+            protected.add(short)
+    return sorted(candidates - protected)
+
+
+def clean_photo_links(text, links):
+    if not links:
+        return text
+    links = set(links)
+    # Remove surrounding horizontal whitespace only; keep paragraph breaks,
+    # hashtags, mentions, punctuation and all other links intact.
+    lines = []
+    for line in text.split('\n'):
+        cleaned = _TCO.sub(lambda m: '' if m.group() in links else m.group(), line)
+        if cleaned != line:
+            cleaned = cleaned.rstrip(' \t')
+            if not cleaned.strip():
+                continue
+        lines.append(cleaned)
+    return '\n'.join(lines) if any(_TCO.fullmatch(v) and v in text for v in links) else text
+
 
 class Engine:
     def __init__(self):
@@ -142,7 +209,7 @@ class Engine:
                     photos=[p.url for p in getattr(media,'photos',[]) or [] if getattr(p,'url',None)]
                     username=t.user.username
                     display_name=getattr(t.user,'displayname',None) or getattr(t.user,'displayName',None) or username
-                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
+                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,photo_links=photo_short_links(t,photos),url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
                     state='pending'
                     mode=self.ad_mode()
                     decision,cleaned,reason=antiads(text,name) if mode!='off' else ('allow',text,'')
@@ -190,8 +257,9 @@ class Engine:
         def clip(s,n):
             if units(s)<=n: return s
             return s.encode('utf-16-le')[:max(0,n-1)*2].decode('utf-16-le',errors='ignore')+'…'
-        full=escape(text)+html_suffix
-        if d['photos'] and units(text+suffix)<=1024 :
+        photo_text=clean_photo_links(text,d.get('photo_links',[])) if d['photos'] else text
+        full=escape(photo_text)+html_suffix
+        if d['photos'] and units(photo_text+suffix)<=1024 :
             if len(d['photos'])==1: await bot.send_photo(**target,photo=d['photos'][0],caption=full,parse_mode='HTML')
             else: await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=full if i==0 else None,parse_mode='HTML' if i==0 else None) for i,url in enumerate(d['photos'][:10])])
         else:
