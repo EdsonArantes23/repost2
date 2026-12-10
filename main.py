@@ -120,6 +120,92 @@ def clean_photo_links(text, links):
     return '\n'.join(lines) if any(_TCO.fullmatch(v) and v in text for v in links) else text
 
 
+# Keep the original video accessible in X; no MP4 downloading or redirects.
+def video_short_links(tweet):
+    media = getattr(tweet, 'media', None)
+    result = []
+    links = getattr(tweet, 'links', []) or []
+    short_keys = ('shortUrl', 'shortURL', 'short_url', 'urlShort', 'url_short', 'tcourl', 'tcoUrl', 'tco_url')
+    for kind, items in [('video', _field(media, 'videos')), ('gif', _field(media, 'animated', 'gifs', 'animatedGifs', 'animated_gifs'))]:
+        if not items:
+            continue
+        for item in items:
+            short = _field(item, *short_keys)
+            expanded = _field(item, 'expandedUrl', 'expanded_url')
+            if not isinstance(short, str) or not _TCO.fullmatch(short):
+                short = None
+                for link in links:
+                    candidate = _field(link, *short_keys)
+                    dest = _field(link, 'expandedUrl', 'expanded_url', 'url')
+                    if isinstance(candidate, str) and _TCO.fullmatch(candidate) and expanded and dest == expanded:
+                        short = candidate
+                        break
+            if short:
+                # Explicit external destinations override ambiguous media metadata.
+                for link in links:
+                    if _field(link, *short_keys) != short:
+                        continue
+                    dest = _field(link, 'expandedUrl', 'expanded_url', 'url')
+                    if dest and dest != expanded:
+                        try:
+                            parsed = urlsplit(dest)
+                            own = parsed.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(tweet.id))+r'(?:/video/\d+)?/?', parsed.path)
+                        except (ValueError, TypeError):
+                            own = False
+                        if not own:
+                            short = None
+                            break
+            entry = {'kind': kind, 'short': short}
+            if entry not in result:
+                result.append(entry)
+    # Some responses include only URL entities, not short URLs on media objects.
+    # Associate only explicit video paths belonging to this exact tweet.
+    if len(result) == 1 and not result[0]['short']:
+        matched = []
+        for link in links:
+            short = _field(link, *short_keys)
+            dest = _field(link, 'expandedUrl', 'expanded_url', 'url')
+            if not isinstance(short, str) or not _TCO.fullmatch(short) or not isinstance(dest, str):
+                continue
+            try:
+                u = urlsplit(dest)
+                if u.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(tweet.id))+r'/video/1/?', u.path):
+                    matched.append(short)
+            except ValueError:
+                pass
+        if len(set(matched)) == 1:
+            result[0]['short'] = matched[0]
+    return result
+
+
+def format_video_links(text, entries, original_url):
+    rows = []
+    remove = set()
+    present = {m.group() for m in _TCO.finditer(text)}
+    for entry in entries or []:
+        kind = entry.get('kind')
+        if kind not in ('video', 'gif'):
+            continue
+        short = entry.get('short')
+        # Do not recreate links removed by AntiAds, or remove unknown URLs.
+        if short and short not in present:
+            continue
+        if isinstance(short, str) and _TCO.fullmatch(short):
+            remove.add(short)
+            url = short
+        else:
+            url = original_url
+        pair = ('🎬 Watch video' if kind == 'video' else '🎞 Watch GIF', url)
+        if pair not in rows:
+            rows.append(pair)
+    body = clean_photo_links(text, remove)
+    if not rows:
+        return body, '', ''
+    plain = ('\n\n' if body.strip() else '') + '\n'.join(label for label, url in rows)
+    html = ('\n\n' if body.strip() else '') + '\n'.join(f'<a href="{escape(url, quote=True)}">{label}</a>' for label, url in rows)
+    return body, plain, html
+
+
 class Engine:
     def __init__(self):
         self.admin=int(env('ADMIN_ID')); self.chat=int(env('GROUP_ID')); self.thread=int(env('THREAD_ID'))
@@ -209,7 +295,7 @@ class Engine:
                     photos=[p.url for p in getattr(media,'photos',[]) or [] if getattr(p,'url',None)]
                     username=t.user.username
                     display_name=getattr(t.user,'displayname',None) or getattr(t.user,'displayName',None) or username
-                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,photo_links=photo_short_links(t,photos),url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
+                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,photo_links=photo_short_links(t,photos),video_links=video_short_links(t),url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
                     state='pending'
                     mode=self.ad_mode()
                     decision,cleaned,reason=antiads(text,name) if mode!='off' else ('allow',text,'')
@@ -217,7 +303,7 @@ class Engine:
                         original=payload
                         proposed=json.loads(payload); proposed['text']=cleaned
                         # Media is not inspected: mixed posts with media require review.
-                        if photos and decision=='clean': decision='review'; reason+='; медиа не проверено'
+                        if (photos or video_short_links(t)) and decision=='clean': decision='review'; reason+='; медиа не проверено'
                         if mode=='soft':
                             if decision=='clean': payload=json.dumps(proposed,ensure_ascii=False)
                             else: state='ad_review'
@@ -257,6 +343,9 @@ class Engine:
         def clip(s,n):
             if units(s)<=n: return s
             return s.encode('utf-16-le')[:max(0,n-1)*2].decode('utf-16-le',errors='ignore')+'…'
+        text, video_plain, video_html = format_video_links(text,d.get('video_links',[]),d['url'])
+        suffix=video_plain+suffix
+        html_suffix=video_html+html_suffix
         photo_text=clean_photo_links(text,d.get('photo_links',[])) if d['photos'] else text
         full=escape(photo_text)+html_suffix
         if d['photos'] and units(photo_text+suffix)<=1024 :
