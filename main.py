@@ -6,7 +6,9 @@ from html import escape
 from urllib.parse import urlsplit
 from telegram import BotCommand, BotCommandScopeChat, InputMediaPhoto, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import RetryAfter, TelegramError, BadRequest, Forbidden, InvalidToken, ChatMigrated
+import httpx
+from datetime import timedelta
 from twscrape import API
 from official import Official
 
@@ -235,6 +237,10 @@ class Engine:
         self.run('INSERT OR IGNORE INTO settings VALUES(?,?)',('list_since',str(time.time())))
         if 'sent_at' not in [r[1] for r in self.db.execute('PRAGMA table_info(posts)')]:
             self.run('ALTER TABLE posts ADD COLUMN sent_at REAL')
+        self.run("CREATE TABLE IF NOT EXISTS x_outbox(id TEXT PRIMARY KEY, target TEXT NOT NULL, plan TEXT NOT NULL, next_part INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending', error TEXT, updated REAL)")
+        with self.db:
+            self.db.execute("UPDATE x_outbox SET state='uncertain',error='Restart during Telegram request' WHERE state='sending'")
+            self.db.execute("UPDATE posts SET state='uncertain' WHERE id IN (SELECT id FROM x_outbox WHERE state='uncertain') AND state='pending'")
         self.official=Official(self)
     def run(self,sql,args=()):
         with self.db: return self.db.execute(sql,args)
@@ -334,28 +340,125 @@ class Engine:
                 self.errors+=1
                 self.due=time.time()+min(1800,self.interval*2**min(self.errors,6))
                 log.warning('X list scan failed: %s',type(e).__name__); self.event('error','X','',type(e).__name__)
-    async def send(self,bot,p):
-        d=json.loads(p['payload']); text=d['text']; target=dict(chat_id=self.chat,message_thread_id=self.thread)
-        username=d.get('username') or d['name']
-        display_name=d.get('display_name') or username
+    @staticmethod
+    def units(text):
+        return len(text.encode('utf-16-le'))//2
+    @classmethod
+    def split_text(cls,text,limit):
+        # Preserve every character, including paragraph breaks. Never cut a surrogate pair.
+        parts=[]
+        while cls.units(text)>limit:
+            size=0; end=0
+            for i,ch in enumerate(text):
+                size+=cls.units(ch)
+                if size>limit: break
+                end=i+1
+            cut=max(text.rfind('\n',0,end),text.rfind(' ',0,end))+1
+            if cut<end//2: cut=end
+            parts.append(text[:cut]); text=text[cut:]
+        if text: parts.append(text)
+        return parts
+    def delivery_plan(self,d,with_photos=True):
+        username=d.get('username') or d['name']; name=d.get('display_name') or username
         profile=f'https://x.com/{username}'
-        suffix=f"\n\n𝕏 {display_name} · 🔗 Original post\n\u2800"
-        html_suffix=f"\n\n<a href=\"{escape(profile, quote=True)}\">𝕏 <b>{escape(display_name)}</b></a> · <a href=\"{escape(d['url'], quote=True)}\">🔗 Original post</a>\n\u2800"
-        def units(s): return len(s.encode('utf-16-le'))//2
-        def clip(s,n):
-            if units(s)<=n: return s
-            return s.encode('utf-16-le')[:max(0,n-1)*2].decode('utf-16-le',errors='ignore')+'…'
-        text, video_plain, video_html = format_video_links(text,d.get('video_links',[]),d['url'])
-        suffix=video_plain+suffix
-        html_suffix=video_html+html_suffix
-        photo_text=clean_photo_links(text,d.get('photo_links',[])) if d['photos'] else text
-        full=escape(photo_text)+html_suffix
-        if d['photos'] and units(photo_text+suffix)<=1024 :
-            if len(d['photos'])==1: await bot.send_photo(**target,photo=d['photos'][0],caption=full,parse_mode='HTML')
-            else: await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=full if i==0 else None,parse_mode='HTML' if i==0 else None) for i,url in enumerate(d['photos'][:10])])
+        suffix=f"\n\n𝕏 {name} · 🔗 Original post\n\u2800"
+        html_suffix=f'\n\n<a href="{escape(profile,quote=True)}">𝕏 <b>{escape(name)}</b></a> · <a href="{escape(d["url"],quote=True)}">🔗 Original post</a>\n\u2800'
+        text,vplain,vhtml=format_video_links(d['text'],d.get('video_links',[]),d['url'])
+        suffix=vplain+suffix; html_suffix=vhtml+html_suffix
+        photos=list(d.get('photos') or [])[:10] if with_photos else []
+        if photos: text=clean_photo_links(text,d.get('photo_links',[]))
+        if photos and self.units(text+suffix)<=1024:
+            return [dict(kind='photo',photos=photos,html=escape(text)+html_suffix,mode='url')]
+        plan=[dict(kind='photo',photos=photos,html='',mode='url')] if photos else []
+        # Reserve footer space on every chunk so the last chunk never exceeds the limit.
+        limit=4096-self.units(suffix)
+        if limit<1: raise ValueError('X footer exceeds Telegram text limit')
+        parts=self.split_text(text,limit) or ['']
+        for i,part in enumerate(parts):
+            plan.append(dict(kind='text',html=escape(part)+(html_suffix if i==len(parts)-1 else '')))
+        return plan
+    @staticmethod
+    async def download_photo(client,url):
+        parsed=urlsplit(url)
+        if parsed.scheme!='https' or parsed.hostname!='pbs.twimg.com' or parsed.username or parsed.password or parsed.port not in (None,443):
+            raise ValueError('Untrusted X photo URL')
+        async with client.stream('GET',url) as response:
+            response.raise_for_status()
+            if response.headers.get('content-type','').split(';')[0].lower() not in ('image/jpeg','image/png','image/webp'):
+                raise ValueError('Unsupported photo content type')
+            data=bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data)>10*1024*1024: raise ValueError('Photo exceeds 10 MiB')
+        if not data: raise ValueError('Empty photo')
+        buf=BytesIO(data); buf.name='photo.'+{'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[response.headers['content-type'].split(';')[0].lower()]; return buf
+    async def send_part(self,bot,target,part,uploads=None):
+        if part['kind']=='text':
+            return await bot.send_message(**target,text=part['html'],parse_mode='HTML',disable_web_page_preview=True)
+        photos=uploads if uploads is not None else part['photos']; caption=part['html'] or None
+        if len(photos)==1:
+            return await bot.send_photo(**target,photo=photos[0],caption=caption,parse_mode='HTML')
+        return await bot.send_media_group(**target,media=[InputMediaPhoto(url,caption=caption if i==0 else None,parse_mode='HTML' if i==0 else None) for i,url in enumerate(photos)])
+    @staticmethod
+    def media_rejected(exc):
+        # Only explicit media failures permit changing the delivery plan.
+        return any(x in str(exc).lower() for x in ('http url','wrong file','file identifier','failed to get','photo_invalid','photo invalid','image_process','image process','media_invalid','media invalid','file is too big','file too large','photo dimensions','image dimensions','wrong type of the web page content','media group'))
+    def save_plan(self,pid,plan):
+        self.run("UPDATE x_outbox SET plan=?,state='pending',updated=? WHERE id=?",(json.dumps(plan,ensure_ascii=False),time.time(),pid))
+    async def send(self,bot,p):
+        pid=p['id']; d=json.loads(p['payload']); target=dict(chat_id=self.chat,message_thread_id=self.thread)
+        out=self.db.execute('SELECT * FROM x_outbox WHERE id=?',(pid,)).fetchone()
+        if out is None:
+            plan=self.delivery_plan(d)
+            self.run('INSERT INTO x_outbox(id,target,plan,updated) VALUES(?,?,?,?)',(pid,json.dumps(target),json.dumps(plan,ensure_ascii=False),time.time()))
+            index=0
         else:
-            full=escape(clip(text,4096-units(suffix)))+html_suffix
-            await bot.send_message(**target,text=full,parse_mode='HTML',disable_web_page_preview=True)
+            if out['state']=='uncertain': return False
+            if out['state']=='sending':
+                self.mark_uncertain(pid,'Previous Telegram request still unconfirmed'); return False
+            if out['state']=='sent': return True
+            plan=json.loads(out['plan']); index=out['next_part']
+            if json.loads(out['target'])!=target:
+                self.mark_uncertain(pid,'Target changed during delivery'); return False
+        while index<len(plan):
+            part=plan[index]; uploads=None
+            if part['kind']=='photo' and part['mode']=='upload':
+                try:
+                    async with asyncio.timeout(35):
+                        async with httpx.AsyncClient(timeout=10,follow_redirects=False) as client:
+                            uploads=[await self.download_photo(client,url) for url in part['photos']]
+                except asyncio.CancelledError: raise
+                except Exception as exc:
+                    self.event('media_error','X',pid,'Photo download failed: '+type(exc).__name__)
+                    plan=self.delivery_plan(d,False); self.save_plan(pid,plan); continue
+            # Commit intent BEFORE any Telegram request. On restart never blindly resend it.
+            self.run("UPDATE x_outbox SET state='sending',updated=? WHERE id=?",(time.time(),pid))
+            try:
+                await self.send_part(bot,target,part,uploads)
+            except asyncio.CancelledError: raise
+            except (BadRequest,Forbidden,InvalidToken,ChatMigrated,RetryAfter) as exc:
+                self.run("UPDATE x_outbox SET state='pending',error=?,updated=? WHERE id=?",(str(exc)[:300],time.time(),pid))
+                if isinstance(exc,BadRequest) and part['kind']=='photo' and self.media_rejected(exc):
+                    if part['mode']=='url':
+                        part['mode']='upload'; self.event('media_error','X',pid,'Photo URL rejected; trying upload')
+                    else:
+                        plan=self.delivery_plan(d,False); self.event('media_error','X',pid,'Photo upload rejected; preserving text and original links')
+                    self.save_plan(pid,plan); continue
+                raise
+            except Exception as exc:
+                self.mark_uncertain(pid,f'{type(exc).__name__}: delivery outcome unknown'); return False
+            finally:
+                for buf in uploads or []: buf.close()
+            index+=1
+            with self.db:
+                self.db.execute("UPDATE x_outbox SET next_part=?,state=?,error=NULL,updated=? WHERE id=?",(index,'sent' if index==len(plan) else 'pending',time.time(),pid))
+                if index==len(plan): self.db.execute("UPDATE posts SET state='sent',sent_at=? WHERE id=?",(time.time(),pid))
+        return True
+    def mark_uncertain(self,pid,reason):
+        with self.db:
+            self.db.execute("UPDATE x_outbox SET state='uncertain',error=?,updated=? WHERE id=?",(reason,time.time(),pid))
+            self.db.execute("UPDATE posts SET state='uncertain' WHERE id=?",(pid,))
+        log.warning('X post %s uncertain: %s',pid,reason); self.event('uncertain','Telegram',pid,reason)
     def expire_posts(self):
         cutoff=time.time()-self.max_post_age
         with self.db:
@@ -378,15 +481,18 @@ class Engine:
             try:
                 if p['created']<=time.time()-self.max_post_age:
                     self.expire_posts(); continue
-                await self.send(bot,p); self.run("UPDATE posts SET state='sent',sent_at=? WHERE id=?",(time.time(),p['id'])); self.event('sent',json.loads(p['payload'])['name'],p['id'])
+                if await self.send(bot,p): self.event('sent',json.loads(p['payload'])['name'],p['id'])
             except TelegramError as e:
-                delay=float(e.retry_after)+1 if isinstance(e,RetryAfter) else min(600,5*2**min(p['attempts'],7))
+                delay=(e.retry_after.total_seconds() if isinstance(e.retry_after,timedelta) else float(e.retry_after))+1 if isinstance(e,RetryAfter) else min(600,5*2**min(p['attempts'],7))
                 self.run('UPDATE posts SET attempts=attempts+1,due=? WHERE id=?',(time.time()+delay,p['id']))
                 detail=f'{type(e).__name__}: {e}'
                 # Avoid logging bot tokens if an exception includes a request URL.
                 detail=re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}\b','[REDACTED]',detail)
                 log.warning('Telegram post %s: %s; attempt=%s; retry in %.0fs',p['id'],detail,p['attempts']+1,delay)
                 self.event('error','Telegram',p['id'],detail)
+            except asyncio.CancelledError: raise
+            except Exception as exc:
+                self.mark_uncertain(p['id'],f'{type(exc).__name__}: local delivery failure; inspect before retry')
             await asyncio.sleep(.8)
     @staticmethod
     def normalize(v):
@@ -555,7 +661,7 @@ class Engine:
         if cmd=='start':
             await reply('🔵 BLUECORE',reply_markup=ReplyKeyboardMarkup([['🏠 Главное меню']],resize_keyboard=True)); await reply(self.dashboard(),reply_markup=self.keyboard()); return
         if cmd=='help':
-            await reply('/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock'); return
+            await reply('/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock /uncertain'); return
         if cmd in ('addfan','addmanyfan','addblogger','addmanyblogger','removefan','removeblogger','removemanyblogger'):
             names=[self.normalize(v) for v in re.split(r'[\s,]+',' '.join(args)) if v]; count=0
             for n in names:
@@ -579,11 +685,17 @@ class Engine:
             try: await c.bot.send_message(chat_id=self.chat,message_thread_id=self.thread,text='Chelsea Repost Bot 2.7 — connection test'); await reply('Тест отправлен.')
             except TelegramError as e: await reply(f'Ошибка Telegram: {e}')
             return
+        if cmd=='uncertain':
+            rows=self.db.execute("SELECT p.id,p.payload,o.next_part,o.error FROM posts p LEFT JOIN x_outbox o ON p.id=o.id WHERE p.state='uncertain' ORDER BY p.created DESC LIMIT 10").fetchall()
+            if not rows: await reply('Нет публикаций с неопределённой доставкой.'); return
+            for r in rows:
+                await reply(f"{json.loads(r['payload'])['url']}\nПодтверждённых частей: {r['next_part'] or 0}\n{r['error'] or 'Неясный результат'}\nАвтоповтор отключён; проверьте тему.",disable_web_page_preview=True)
+            return
         if cmd=='status':
             self.expire_posts()
-            counts=dict(self.db.execute('SELECT state,count(*) FROM posts GROUP BY state').fetchall()); total,errors=self.db.execute('SELECT count(*),coalesce(sum(errors>0),0) FROM sources').fetchone(); await reply(f'Записей настроек источников: {total}\nОшибок списка подряд: {self.errors}\nПоследняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"} UTC\nПолучено за проверку: {self.last_count}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nПросрочено: {counts.get("expired",0)}\nМакс. возраст X: {self.max_post_age/3600:g} ч.\nВетка: {self.thread}\nИнтервал: {self.interval} сек.'); return
+            counts=dict(self.db.execute('SELECT state,count(*) FROM posts GROUP BY state').fetchall()); total,errors=self.db.execute('SELECT count(*),coalesce(sum(errors>0),0) FROM sources').fetchone(); await reply(f'Записей настроек источников: {total}\nОшибок списка подряд: {self.errors}\nПоследняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"} UTC\nПолучено за проверку: {self.last_count}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nНеясная доставка: {counts.get("uncertain",0)}\nПросрочено: {counts.get("expired",0)}\nМакс. возраст X: {self.max_post_age/3600:g} ч.\nВетка: {self.thread}\nИнтервал: {self.interval} сек.'); return
 
 def main():
     engine=Engine(); app=Application.builder().token(env('BOT_TOKEN')).post_init(engine.start).post_shutdown(engine.stop).build()
-    app.add_handler(CommandHandler('start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords status force pause resume test speed trust untrust block unblock'.split(),engine.command)); app.add_handler(CallbackQueryHandler(engine.panel)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,engine.panel_input)); app.run_polling(drop_pending_updates=False)
+    app.add_handler(CommandHandler('start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords status force pause resume test speed trust untrust block unblock uncertain'.split(),engine.command)); app.add_handler(CallbackQueryHandler(engine.panel)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,engine.panel_input)); app.run_polling(drop_pending_updates=False)
 if __name__=='__main__': main()
