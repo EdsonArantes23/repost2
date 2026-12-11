@@ -95,7 +95,7 @@ def photo_short_links(tweet, photos):
             path = re.fullmatch(r'/[^/]+/status/(\d+)/photo/([1-9]\d*)/?', parsed.path)
             own_photo = (parsed.scheme in ('http', 'https') and parsed.hostname in
                          ('x.com', 'www.x.com', 'twitter.com', 'www.twitter.com') and
-                         path and path[1] == str(tweet.id) and int(path[2]) <= len(selected))
+                         path and path[1] == str(_field(tweet,'id','id_str')) and int(path[2]) <= len(selected))
         except ValueError:
             own_photo = False
         if own_photo or expanded in selected:
@@ -123,10 +123,10 @@ def clean_photo_links(text, links):
 
 
 # Keep the original video accessible in X; no MP4 downloading or redirects.
-def video_short_links(tweet):
-    media = getattr(tweet, 'media', None)
+def _single_video_short_links(tweet):
+    media = _field(tweet, 'media')
     result = []
-    links = getattr(tweet, 'links', []) or []
+    links = _field(tweet, 'links') or []
     short_keys = ('shortUrl', 'shortURL', 'short_url', 'urlShort', 'url_short', 'tcourl', 'tcoUrl', 'tco_url')
     for kind, items in [('video', _field(media, 'videos')), ('gif', _field(media, 'animated', 'gifs', 'animatedGifs', 'animated_gifs'))]:
         if not items:
@@ -151,7 +151,7 @@ def video_short_links(tweet):
                     if dest and dest != expanded:
                         try:
                             parsed = urlsplit(dest)
-                            own = parsed.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(tweet.id))+r'(?:/video/\d+)?/?', parsed.path)
+                            own = parsed.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(_field(tweet,'id','id_str')))+r'(?:/video/\d+)?/?', parsed.path)
                         except (ValueError, TypeError):
                             own = False
                         if not own:
@@ -171,7 +171,7 @@ def video_short_links(tweet):
                 continue
             try:
                 u = urlsplit(dest)
-                if u.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(tweet.id))+r'/video/1/?', u.path):
+                if u.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and re.fullmatch(r'/[^/]+/status/'+re.escape(str(_field(tweet,'id','id_str')))+r'/video/1/?', u.path):
                     matched.append(short)
             except ValueError:
                 pass
@@ -179,6 +179,56 @@ def video_short_links(tweet):
             result[0]['short'] = matched[0]
     return result
 
+
+
+def video_short_links(tweet):
+    present = set(_TCO.findall(_field(tweet, 'rawContent', 'raw_content') or ''))
+    external = {e['short'] for e in external_short_links(tweet)}
+    result = []
+    seen = set()
+    pending = [(tweet, False)]
+    while pending and len(seen) < 8:
+        node, quoted = pending.pop(0)
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        node_id = _field(node, 'id', 'id_str')
+        user = _field(node, 'user')
+        username = _field(user, 'username')
+        url = _field(node, 'url')
+        if not url and username and node_id:
+            url = f'https://x.com/{username}/status/{node_id}'
+        for entry in _single_video_short_links(node):
+            short = entry['short']
+            if short in external:
+                short = None
+            if short not in present:
+                short = None
+            # A quote is not necessarily the actual media of the outer post.
+            if quoted and not short:
+                continue
+            item = dict(kind=entry['kind'], short=short, target=url, tweet_id=str(node_id or ''))
+            if item not in result:
+                result.append(item)
+        for keys, is_quote in [(('retweetedTweet','retweeted_tweet'), quoted), (('quotedTweet','quoted_tweet'), True)]:
+            child = _field(node, *keys)
+            if child is not None:
+                pending.append((child, is_quote))
+    # Prefer a confirmed short link over a duplicate generic media fallback.
+    specific = {e['kind'] for e in result if e['short']}
+    return [e for e in result if e['short'] or e['kind'] not in specific]
+
+
+def video_status_destination(dest):
+    try:
+        u = urlsplit(dest)
+        if u.scheme in ('http','https') and u.hostname in ('x.com','www.x.com','twitter.com','www.twitter.com') and not u.username and not u.password:
+            m = re.fullmatch(r'/[^/]+/status/(\d+)/video/[1-9]\d*/?', u.path)
+            if m:
+                return m[1]
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def article_link_label(url):
@@ -248,21 +298,22 @@ def external_short_links(tweet):
 _TCO_CACHE={}
 _TCO_LOCK=asyncio.Semaphore(4)
 
-async def resolve_external_short(short, client):
+async def resolve_external_short(short, client, allow_video=False):
     if not isinstance(short,str) or not _TCO.fullmatch(short): return None
     key='https://t.co/'+short.rsplit('/',1)[1]
-    cached=_TCO_CACHE.get(key)
+    cache_key=(key,allow_video)
+    cached=_TCO_CACHE.get(cache_key)
     if cached and cached[0]>time.monotonic(): return cached[1]
     dest=None
     try:
         async with _TCO_LOCK:
             async with client.stream('GET',key,follow_redirects=False) as response:
                 location=response.headers.get('location','')
-                if response.status_code in (301,302,303,307,308) and external_destination(location):
+                if response.status_code in (301,302,303,307,308) and (external_destination(location) or (allow_video and video_status_destination(location))):
                     dest=location
     except (httpx.HTTPError,ValueError): pass
     if len(_TCO_CACHE)>=2048: _TCO_CACHE.pop(next(iter(_TCO_CACHE)))
-    _TCO_CACHE[key]=(time.monotonic()+(86400 if dest else 300),dest)
+    _TCO_CACHE[cache_key]=(time.monotonic()+(86400 if dest else 300),dest)
     return dest
 
 
@@ -276,9 +327,21 @@ async def enrich_external_links(d):
     try:
         async with asyncio.timeout(4):
             async with httpx.AsyncClient(timeout=2,follow_redirects=False,trust_env=False) as client:
-                results=await asyncio.gather(*(resolve_external_short(short,client) for short in shorts))
+                results=await asyncio.gather(*(resolve_external_short(short,client,True) for short in shorts))
         for short,dest in zip(shorts,results):
-            if dest: entries.append(dict(short=short,url=dest,label=article_link_label(dest)))
+            if not dest: continue
+            if external_destination(dest):
+                entries.append(dict(short=short,url=dest,label=article_link_label(dest)))
+                continue
+            video_id=video_status_destination(dest)
+            if not video_id: continue
+            videos=d.setdefault('video_links',[])
+            matching=[e for e in videos if e.get('tweet_id')==video_id and not e.get('short')]
+            if matching:
+                matching[0]['short']=short
+            elif not any(e.get('short')==short for e in videos):
+                # Explicit X video path is positive evidence even if the embedded tweet was unavailable.
+                videos.append(dict(kind='video',short=short,target=dest,tweet_id=video_id))
         d['external_links']=entries
     except TimeoutError:
         pass
@@ -299,7 +362,7 @@ def format_video_links(text, entries, original_url, external_entries=()):
             remove.add(short)
             url = short
         else:
-            url = original_url
+            url = entry.get('target') or original_url
         pair = ('🎬 Watch video' if kind == 'video' else '🎞 Watch GIF', url)
         if pair not in rows:
             rows.append(pair)
