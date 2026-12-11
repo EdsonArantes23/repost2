@@ -194,7 +194,7 @@ def article_link_label(url):
         'independent.co.uk': 'The Independent', 'standard.co.uk': 'Evening Standard',
         'mirror.co.uk': 'Daily Mirror', 'goal.com': 'GOAL', 'reuters.com': 'Reuters',
         'transfermarkt.com': 'Transfermarkt', 'transfermarkt.co.uk': 'Transfermarkt',
-        'premierleague.com': 'Premier League', 'uefa.com': 'UEFA', 'fifa.com': 'FIFA',
+        'roundtable.io': 'Roundtable', 'premierleague.com': 'Premier League', 'uefa.com': 'UEFA', 'fifa.com': 'FIFA',
     }
     parsed = urlsplit(url)
     if (domain == 'nytimes.com' or domain.endswith('.nytimes.com')) and parsed.path.startswith('/athletic/'):
@@ -204,37 +204,84 @@ def article_link_label(url):
     return '📰 Read article — ' + name
 
 
+def external_destination(dest):
+    if not isinstance(dest, str) or not dest or any(c.isspace() or ord(c)<32 for c in dest):
+        return False
+    try:
+        u=urlsplit(dest); host=(u.hostname or '').lower().rstrip('.')
+        return (u.scheme in ('http','https') and '.' in host and not u.username and not u.password
+                and u.port in (None,80,443) and not any(host==h or host.endswith('.'+h)
+                for h in ('x.com','twitter.com','t.co','twimg.com')))
+    except ValueError:
+        return False
+
+
 def external_short_links(tweet):
-    """Only use explicit expanded URL entities; do not resolve short URLs."""
-    found = {}
-    for link in getattr(tweet, 'links', []) or []:
-        short = _field(link, 'tcourl', 'tcoUrl', 'tco_url', 'shortUrl', 'short_url')
-        dest = _field(link, 'expandedUrl', 'expanded_url', 'url')
-        if isinstance(short, str) and _TCO.fullmatch(short):
-            found.setdefault(short, set()).add(dest if isinstance(dest, str) else '')
-    result = []
-    for short, destinations in found.items():
-        if len(destinations) != 1:
-            continue
-        dest = next(iter(destinations))
-        if not dest or any(c.isspace() or ord(c) < 32 for c in dest):
-            continue
-        try:
-            u = urlsplit(dest)
-            host = (u.hostname or '').lower().rstrip('.')
-            if u.scheme not in ('http', 'https') or not host or '.' not in host or u.username or u.password:
-                continue
-            if any(host == h or host.endswith('.'+h) for h in ('x.com','twitter.com','t.co','twimg.com')):
-                continue
-            # Accessing port validates malformed URL authorities.
-            if u.port not in (None, 80, 443):
-                continue
-        except ValueError:
-            continue
-        domain = host.removeprefix('www.')
-        label = article_link_label(dest)
-        result.append(dict(short=short, url=dest, label=label))
-    return result
+    """Use matching URL entities in the post and embedded original/quote."""
+    present={m.group() for m in _TCO.finditer(_field(tweet,'rawContent','raw_content') or '')}
+    found={}; visited=set(); pending=[tweet]
+    while pending and len(visited)<8:
+        node=pending.pop(0)
+        if id(node) in visited: continue
+        visited.add(id(node))
+        for link in _field(node,'links') or []:
+            short=_field(link,'tcourl','tcoUrl','tco_url','shortUrl','short_url')
+            dest=_field(link,'expandedUrl','expanded_url','url')
+            if isinstance(short,str) and short in present and isinstance(dest,str) and not _TCO.fullmatch(dest):
+                found.setdefault(short,set()).add(dest)
+        for key in ('retweetedTweet','retweeted_tweet','quotedTweet','quoted_tweet'):
+            child=_field(node,key)
+            if child is not None: pending.append(child)
+        # Card data is usable only when explicitly paired with the same short URL.
+        card=_field(node,'card')
+        short=_field(card,'tcourl','tcoUrl','shortUrl','short_url','url')
+        dest=_field(card,'expandedUrl','expanded_url','destinationUrl','destination_url')
+        if isinstance(short,str) and short in present and isinstance(dest,str) and not _TCO.fullmatch(dest):
+            found.setdefault(short,set()).add(dest)
+    return [dict(short=short,url=dest,label=article_link_label(dest))
+            for short,values in found.items() if len(values)==1
+            for dest in values if external_destination(dest)]
+
+
+# Resolve only the first redirect from the fixed public t.co host. Never visit
+# the destination website, send X cookies, or download external page content.
+_TCO_CACHE={}
+_TCO_LOCK=asyncio.Semaphore(4)
+
+async def resolve_external_short(short, client):
+    if not isinstance(short,str) or not _TCO.fullmatch(short): return None
+    key='https://t.co/'+short.rsplit('/',1)[1]
+    cached=_TCO_CACHE.get(key)
+    if cached and cached[0]>time.monotonic(): return cached[1]
+    dest=None
+    try:
+        async with _TCO_LOCK:
+            async with client.stream('GET',key,follow_redirects=False) as response:
+                location=response.headers.get('location','')
+                if response.status_code in (301,302,303,307,308) and external_destination(location):
+                    dest=location
+    except (httpx.HTTPError,ValueError): pass
+    if len(_TCO_CACHE)>=2048: _TCO_CACHE.pop(next(iter(_TCO_CACHE)))
+    _TCO_CACHE[key]=(time.monotonic()+(86400 if dest else 300),dest)
+    return dest
+
+
+async def enrich_external_links(d):
+    entries=list(d.get('external_links') or [])
+    known={e.get('short') for e in entries}
+    known.update(d.get('photo_links') or [])
+    known.update(e.get('short') for e in d.get('video_links') or [])
+    shorts=list(dict.fromkeys(m.group() for m in _TCO.finditer(d['text']) if m.group() not in known))[:6]
+    if not shorts: return
+    try:
+        async with asyncio.timeout(4):
+            async with httpx.AsyncClient(timeout=2,follow_redirects=False,trust_env=False) as client:
+                results=await asyncio.gather(*(resolve_external_short(short,client) for short in shorts))
+        for short,dest in zip(shorts,results):
+            if dest: entries.append(dict(short=short,url=dest,label=article_link_label(dest)))
+        d['external_links']=entries
+    except TimeoutError:
+        pass
 
 def format_video_links(text, entries, original_url, external_entries=()):
     rows = []
@@ -261,7 +308,7 @@ def format_video_links(text, entries, original_url, external_entries=()):
         if short not in present or short in remove:
             continue
         url, label = entry.get('url'), entry.get('label')
-        if not isinstance(url, str) or not isinstance(label, str):
+        if not external_destination(url) or not isinstance(label, str):
             continue
         remove.add(short)
         pair = (article_link_label(url), url)
@@ -476,6 +523,9 @@ class Engine:
         pid=p['id']; d=json.loads(p['payload']); target=dict(chat_id=self.chat,message_thread_id=self.thread)
         out=self.db.execute('SELECT * FROM x_outbox WHERE id=?',(pid,)).fetchone()
         if out is None:
+            await enrich_external_links(d)
+            # Persist enrichment so retries and media fallbacks use the same links.
+            self.run('UPDATE posts SET payload=? WHERE id=?',(json.dumps(d,ensure_ascii=False),pid))
             plan=self.delivery_plan(d)
             self.run('INSERT INTO x_outbox(id,target,plan,updated) VALUES(?,?,?,?)',(pid,json.dumps(target),json.dumps(plan,ensure_ascii=False),time.time()))
             index=0
