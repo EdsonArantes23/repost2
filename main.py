@@ -180,7 +180,63 @@ def video_short_links(tweet):
     return result
 
 
-def format_video_links(text, entries, original_url):
+
+def article_link_label(url):
+    domain = (urlsplit(url).hostname or '').lower().rstrip('.').removeprefix('www.')
+    sites = {
+        'dailymail.co.uk': 'Daily Mail', 'dailymail.com': 'Daily Mail', 'mailonline.com': 'Daily Mail',
+        'theathletic.com': 'The Athletic', 'theathletic.co.uk': 'The Athletic',
+        'nytimes.com': 'The New York Times', 'bbc.co.uk': 'BBC Sport', 'bbc.com': 'BBC Sport',
+        'skysports.com': 'Sky Sports', 'theguardian.com': 'The Guardian',
+        'telegraph.co.uk': 'The Telegraph', 'espn.com': 'ESPN', 'espn.co.uk': 'ESPN',
+        'fabrizioromano.com': 'Fabrizio Romano', 'chelseafc.com': 'Chelsea FC',
+        'football.london': 'Football London', 'talksport.com': 'talkSPORT',
+        'independent.co.uk': 'The Independent', 'standard.co.uk': 'Evening Standard',
+        'mirror.co.uk': 'Daily Mirror', 'goal.com': 'GOAL', 'reuters.com': 'Reuters',
+        'transfermarkt.com': 'Transfermarkt', 'transfermarkt.co.uk': 'Transfermarkt',
+        'premierleague.com': 'Premier League', 'uefa.com': 'UEFA', 'fifa.com': 'FIFA',
+    }
+    parsed = urlsplit(url)
+    if (domain == 'nytimes.com' or domain.endswith('.nytimes.com')) and parsed.path.startswith('/athletic/'):
+        name = 'The Athletic'
+    else:
+        name = next((name for host, name in sites.items() if domain == host or domain.endswith('.'+host)), domain)
+    return '📰 Read article — ' + name
+
+
+def external_short_links(tweet):
+    """Only use explicit expanded URL entities; do not resolve short URLs."""
+    found = {}
+    for link in getattr(tweet, 'links', []) or []:
+        short = _field(link, 'tcourl', 'tcoUrl', 'tco_url', 'shortUrl', 'short_url')
+        dest = _field(link, 'expandedUrl', 'expanded_url', 'url')
+        if isinstance(short, str) and _TCO.fullmatch(short):
+            found.setdefault(short, set()).add(dest if isinstance(dest, str) else '')
+    result = []
+    for short, destinations in found.items():
+        if len(destinations) != 1:
+            continue
+        dest = next(iter(destinations))
+        if not dest or any(c.isspace() or ord(c) < 32 for c in dest):
+            continue
+        try:
+            u = urlsplit(dest)
+            host = (u.hostname or '').lower().rstrip('.')
+            if u.scheme not in ('http', 'https') or not host or '.' not in host or u.username or u.password:
+                continue
+            if any(host == h or host.endswith('.'+h) for h in ('x.com','twitter.com','t.co','twimg.com')):
+                continue
+            # Accessing port validates malformed URL authorities.
+            if u.port not in (None, 80, 443):
+                continue
+        except ValueError:
+            continue
+        domain = host.removeprefix('www.')
+        label = article_link_label(dest)
+        result.append(dict(short=short, url=dest, label=label))
+    return result
+
+def format_video_links(text, entries, original_url, external_entries=()):
     rows = []
     remove = set()
     present = {m.group() for m in _TCO.finditer(text)}
@@ -200,11 +256,22 @@ def format_video_links(text, entries, original_url):
         pair = ('🎬 Watch video' if kind == 'video' else '🎞 Watch GIF', url)
         if pair not in rows:
             rows.append(pair)
+    for entry in external_entries or []:
+        short = entry.get('short')
+        if short not in present or short in remove:
+            continue
+        url, label = entry.get('url'), entry.get('label')
+        if not isinstance(url, str) or not isinstance(label, str):
+            continue
+        remove.add(short)
+        pair = (article_link_label(url), url)
+        if pair not in rows:
+            rows.append(pair)
     body = clean_photo_links(text, remove)
     if not rows:
         return body, '', ''
     plain = ('\n\n' if body.strip() else '') + '\n'.join(label for label, url in rows)
-    html = ('\n\n' if body.strip() else '') + '\n'.join(f'<a href="{escape(url, quote=True)}">{label}</a>' for label, url in rows)
+    html = ('\n\n' if body.strip() else '') + '\n'.join(f'<a href="{escape(url, quote=True)}">{escape(label)}</a>' for label, url in rows)
     return body, plain, html
 
 
@@ -303,7 +370,7 @@ class Engine:
                     photos=[p.url for p in getattr(media,'photos',[]) or [] if getattr(p,'url',None)]
                     username=t.user.username
                     display_name=getattr(t.user,'displayname',None) or getattr(t.user,'displayName',None) or username
-                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,photo_links=photo_short_links(t,photos),video_links=video_short_links(t),url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
+                    payload=json.dumps(dict(text=text,name=name,username=username,display_name=display_name,photos=photos,photo_links=photo_short_links(t,photos),video_links=video_short_links(t),external_links=external_short_links(t),url=f'https://x.com/{username}/status/{t.id}'),ensure_ascii=False)
                     state='pending'
                     mode=self.ad_mode()
                     decision,cleaned,reason=antiads(text,name) if mode!='off' else ('allow',text,'')
@@ -363,7 +430,7 @@ class Engine:
         profile=f'https://x.com/{username}'
         suffix=f"\n\n𝕏 {name} · 🔗 Original post\n\u2800"
         html_suffix=f'\n\n<a href="{escape(profile,quote=True)}">𝕏 <b>{escape(name)}</b></a> · <a href="{escape(d["url"],quote=True)}">🔗 Original post</a>\n\u2800'
-        text,vplain,vhtml=format_video_links(d['text'],d.get('video_links',[]),d['url'])
+        text,vplain,vhtml=format_video_links(d['text'],d.get('video_links',[]),d['url'],d.get('external_links',[]))
         suffix=vplain+suffix; html_suffix=vhtml+html_suffix
         photos=list(d.get('photos') or [])[:10] if with_photos else []
         if photos: text=clean_photo_links(text,d.get('photo_links',[]))
