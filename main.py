@@ -212,6 +212,7 @@ class Engine:
         self.interval=max(15,int(os.getenv('CHECK_INTERVAL','30')))
         self.list_id=int(os.getenv('X_LIST_ID','0') or '0')
         self.limit=max(20,int(os.getenv('LIST_LIMIT','100')))
+        self.max_post_age=max(60,int(os.getenv('X_MAX_POST_AGE_SECONDS','21600')))
         self.due=0; self.errors=0; self.last_ok=0; self.last_count=0
         self.poll_wake=asyncio.Event()
         self.path=Path(os.getenv('DATA_DIR','data')); self.path.mkdir(parents=True,exist_ok=True)
@@ -284,6 +285,7 @@ class Engine:
                     count+=1
                     name=t.user.username.lower()
                     source=self.db.execute('SELECT * FROM sources WHERE name=?',(name,)).fetchone()
+                    if t.date.timestamp()<time.time()-self.max_post_age: continue
                     if t.date.timestamp()<float(self.db.execute("SELECT value FROM settings WHERE key='list_since'").fetchone()[0]): continue
                     if source and source['kind']=='blocked': self.event('blocked',name,t.id); continue
                     text=t.rawContent or ''
@@ -354,9 +356,19 @@ class Engine:
         else:
             full=escape(clip(text,4096-units(suffix)))+html_suffix
             await bot.send_message(**target,text=full,parse_mode='HTML',disable_web_page_preview=True)
+    def expire_posts(self):
+        cutoff=time.time()-self.max_post_age
+        with self.db:
+            rows=self.db.execute("SELECT id FROM posts WHERE state IN ('pending','ad_review') AND created<=?",(cutoff,)).fetchall()
+            self.db.execute("UPDATE posts SET state='expired' WHERE state IN ('pending','ad_review') AND created<=?",(cutoff,))
+        for row in rows:
+            log.info('X post %s expired: older than %s seconds',row[0],self.max_post_age)
+            self.event('expired','X',row[0],'Publication age limit')
+        return len(rows)
     async def publish(self,bot):
         while True:
             self.wake.clear()
+            self.expire_posts()
             if self.db.execute("SELECT 1 FROM settings WHERE key='paused'").fetchone(): await asyncio.sleep(2); continue
             p=self.db.execute("SELECT * FROM posts WHERE state='pending' AND due<=? ORDER BY created LIMIT 1",(time.time(),)).fetchone()
             if not p:
@@ -364,10 +376,17 @@ class Engine:
                 except TimeoutError: pass
                 continue
             try:
+                if p['created']<=time.time()-self.max_post_age:
+                    self.expire_posts(); continue
                 await self.send(bot,p); self.run("UPDATE posts SET state='sent',sent_at=? WHERE id=?",(time.time(),p['id'])); self.event('sent',json.loads(p['payload'])['name'],p['id'])
             except TelegramError as e:
                 delay=float(e.retry_after)+1 if isinstance(e,RetryAfter) else min(600,5*2**min(p['attempts'],7))
-                self.run('UPDATE posts SET attempts=attempts+1,due=? WHERE id=?',(time.time()+delay,p['id'])); log.warning('Telegram post %s: %s',p['id'],type(e).__name__); self.event('error','Telegram',p['id'],type(e).__name__)
+                self.run('UPDATE posts SET attempts=attempts+1,due=? WHERE id=?',(time.time()+delay,p['id']))
+                detail=f'{type(e).__name__}: {e}'
+                # Avoid logging bot tokens if an exception includes a request URL.
+                detail=re.sub(r'\b\d{5,}:[A-Za-z0-9_-]{20,}\b','[REDACTED]',detail)
+                log.warning('Telegram post %s: %s; attempt=%s; retry in %.0fs',p['id'],detail,p['attempts']+1,delay)
+                self.event('error','Telegram',p['id'],detail)
             await asyncio.sleep(.8)
     @staticmethod
     def normalize(v):
@@ -561,7 +580,8 @@ class Engine:
             except TelegramError as e: await reply(f'Ошибка Telegram: {e}')
             return
         if cmd=='status':
-            counts=dict(self.db.execute('SELECT state,count(*) FROM posts GROUP BY state').fetchall()); total,errors=self.db.execute('SELECT count(*),coalesce(sum(errors>0),0) FROM sources').fetchone(); await reply(f'Записей настроек источников: {total}\nОшибок списка подряд: {self.errors}\nПоследняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"} UTC\nПолучено за проверку: {self.last_count}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nВетка: {self.thread}\nИнтервал: {self.interval} сек.'); return
+            self.expire_posts()
+            counts=dict(self.db.execute('SELECT state,count(*) FROM posts GROUP BY state').fetchall()); total,errors=self.db.execute('SELECT count(*),coalesce(sum(errors>0),0) FROM sources').fetchone(); await reply(f'Записей настроек источников: {total}\nОшибок списка подряд: {self.errors}\nПоследняя успешная проверка: {time.strftime("%Y-%m-%d %H:%M:%S",time.gmtime(self.last_ok)) if self.last_ok else "нет"} UTC\nПолучено за проверку: {self.last_count}\nОтправлено: {counts.get("sent",0)}\nВ очереди: {counts.get("pending",0)}\nПросрочено: {counts.get("expired",0)}\nМакс. возраст X: {self.max_post_age/3600:g} ч.\nВетка: {self.thread}\nИнтервал: {self.interval} сек.'); return
 
 def main():
     engine=Engine(); app=Application.builder().token(env('BOT_TOKEN')).post_init(engine.start).post_shutdown(engine.stop).build()
