@@ -472,6 +472,67 @@ def format_video_links(text, entries, original_url, external_entries=()):
     return body, plain, html
 
 
+# Match only in raw X post text, never in the generated HTML footer.
+_X_TOKEN = re.compile(
+    r"(?i:https?://|www\.)[^\s<>]+"
+    r"|(?<![\w@/])@(?P<handle>[A-Za-z0-9_]{1,15})(?![\w@])"
+)
+
+
+def profile_names(tweet):
+    names = {}
+    pending = [tweet]
+    seen = set()
+    while pending and len(seen) < 10:
+        node = pending.pop(0)
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        for user in [_field(node, 'user'), *(_field(node, 'mentionedUsers', 'mentioned_users') or [])]:
+            handle = _field(user, 'username', 'screen_name')
+            label = _field(user, 'displayname', 'displayName', 'name')
+            if handle and label and label.strip():
+                names.setdefault(handle.lower(), ' '.join(label.split()))
+        pending.extend([_field(node, 'retweetedTweet'), _field(node, 'quotedTweet')])
+    return names
+
+
+def x_labels(text, names):
+    # Work in visible characters before calculating Telegram caption and chunk lengths.
+    pieces, links = [], {}
+    pos = size = 0
+    for m in _X_TOKEN.finditer(text):
+        handle = m.group('handle')
+        if not handle:
+            continue
+        prefix = text[pos:m.start()]
+        pieces.append(prefix)
+        size += len(prefix)
+        label = '𝕏 ' + (names.get(handle.lower()) or handle)
+        links[(size, size+len(label))] = handle
+        pieces.append(label)
+        size += len(label)
+        pos = m.end()
+    pieces.append(text[pos:])
+    return ''.join(pieces), links
+
+
+def x_body_html(text, spans, offset=0):
+    chunks = []
+    pos = 0
+    for (start, end), handle in spans.items():
+        if start >= offset + len(text):
+            break
+        if start < offset or end > offset + len(text):
+            continue
+        a, b = start - offset, end - offset
+        chunks.append(escape(text[pos:a]))
+        chunks.append(f'<a href="https://x.com/{handle}">𝕏 <b>{escape(text[a+2:b])}</b></a>')
+        pos = b
+    chunks.append(escape(text[pos:]))
+    return "".join(chunks)
+
+
 class Engine:
     def __init__(self):
         self.admin = int(env("ADMIN_ID"))
@@ -661,6 +722,7 @@ class Engine:
             name=name,
             username=username,
             display_name=display_name,
+            mention_names=profile_names(t),
             photos=photos,
             photo_links=photo_short_links(t, photos),
             video_links=video_short_links(t),
@@ -770,9 +832,10 @@ class Engine:
         return len(text.encode("utf-16-le")) // 2
 
     @classmethod
-    def split_text(cls, text, limit):
+    def split_text(cls, text, limit, spans=()):
         # Preserve every character, including paragraph breaks. Never cut a surrogate pair.
         parts = []
+        offset = 0
         while cls.units(text) > limit:
             size = 0
             end = 0
@@ -786,6 +849,11 @@ class Engine:
                 raise ValueError("Insufficient text budget")
             if not cut or cut < end // 2:
                 cut = end
+            for start, stop in spans:
+                if start <= offset + cut < stop and start >= offset and cls.units(text[start-offset:stop-offset]) <= limit:
+                    cut = (start if start > offset else stop) - offset
+                    break
+            offset += cut
             parts.append(text[:cut])
             text = text[cut:]
         if text:
@@ -806,16 +874,22 @@ class Engine:
         photos = list(d.get("photos") or [])[:10] if with_photos else []
         if photos:
             text = clean_photo_links(text, d.get("photo_links", []))
+        names = dict(d.get("mention_names") or {})
+        names.setdefault(username.lower(), name)
+        text, spans = x_labels(text, names)
         if photos and self.units(text + suffix) <= 1024:
-            return [dict(kind="photo", photos=photos, html=escape(text) + html_suffix, mode="url")]
+            return [dict(kind="photo", photos=photos, html=x_body_html(text, spans) + html_suffix, mode="url")]
         plan = [dict(kind="photo", photos=photos, html="", mode="url")] if photos else []
         # Reserve footer space on every chunk so the last chunk never exceeds the limit.
         limit = 4096 - self.units(suffix)
         if limit < 1:
             raise ValueError("X footer exceeds Telegram text limit")
-        parts = self.split_text(text, limit) or [""]
+        parts = self.split_text(text, limit, spans) or [""]
+        offset = 0
         for i, part in enumerate(parts):
-            plan.append(dict(kind="text", html=escape(part) + (html_suffix if i == len(parts) - 1 else "")))
+            body = x_body_html(part, spans, offset)
+            plan.append(dict(kind="text", html=body + (html_suffix if i == len(parts) - 1 else "")))
+            offset += len(part)
         return plan
 
     @staticmethod
