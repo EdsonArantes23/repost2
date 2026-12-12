@@ -581,6 +581,7 @@ class Official:
         if not photos or os.getenv('OFFICIAL_REPUBLISH_AUTHORIZED','0')!='1': return
         from telegram import InputMediaPhoto
         for i in range(0,len(photos),10):
+            if time.time()<self.telegram_until(): break
             batch=photos[i:i+10]
             try:
                 if len(batch)==1: await bot.send_photo(chat_id=self.e.chat,message_thread_id=topic,photo=batch[0])
@@ -609,7 +610,7 @@ class Official:
                 try: items=await self.discover(client)
                 except SourceBlocked as exc: self.block(exc); return str(exc)
                 for u,item in list(items.items())[:30]:
-                    if sent>=count: break
+                    if sent>=count or time.time()<self.telegram_until(): break
                     target=KNOWN_ALIAS.get(u,u)
                     if target in seen: continue
                     checked+=1
@@ -632,7 +633,8 @@ class Official:
                         seen.add(target); sent+=1
                     except Exception as exc:
                         errors+=1; self.log_event('error',u,f'Test: {type(exc).__name__}: {str(exc)[:180]}')
-                        if isinstance(exc,SourceBlocked): break
+                        self.telegram_pause(exc)
+                        if isinstance(exc,SourceBlocked) or time.time()<self.telegram_until(): break
             return f'Тест: отправлено {sent}/{count}, проверено {checked}, ошибок {errors}. База антидублей не изменена.'
 
     async def deliver(self,client,bot,u,item):
@@ -664,7 +666,7 @@ class Official:
             self.e.run('DELETE FROM official_outbox WHERE url=?',(u,)); return await self.deliver(client,bot,u,item)
         messages=json.loads(raw_messages)
         for i in range(next_part,len(messages)):
-            if not self.enabled(): return False
+            if not self.enabled() or time.time()<self.telegram_until(): return False
             if self.thread!=topic:
                 # Settings changed between awaited calls; keep the remainder on hold.
                 return False

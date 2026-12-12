@@ -2,7 +2,7 @@
 Run: python -m unittest -v test_official.py
 Set CHELSEA_FIXTURE_DIR to a directory of saved Chelsea HTML pages for archive tests.
 """
-import asyncio, json, os, sqlite3, sys, time, types, unittest
+import json, os, sqlite3, sys, time, types, unittest
 from datetime import datetime, timezone
 from html import escape, unescape
 from pathlib import Path
