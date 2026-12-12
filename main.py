@@ -1,7 +1,7 @@
 from io import BytesIO
 import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
-from html import escape
+from html import escape, unescape
 from urllib.parse import urlsplit
 from telegram import (
     BotCommand,
@@ -497,6 +497,13 @@ def profile_names(tweet):
     return names
 
 
+def decode_x_text(value):
+    # Decode complete entities once before escaping for Telegram HTML.
+    # Avoid interpreting fragments in URLs such as &notebook= or &copy=.
+    return re.sub(r"&(?:#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,8}|amp|AMP|lt|LT|gt|GT|quot|QUOT|apos|nbsp);",
+                  lambda m: unescape(m.group()), value)
+
+
 def x_labels(text, names):
     # Work in visible characters before calculating Telegram caption and chunk lengths.
     pieces, links = [], {}
@@ -862,19 +869,19 @@ class Engine:
 
     def delivery_plan(self, d, with_photos=True):
         username = d.get("username") or d["name"]
-        name = d.get("display_name") or username
+        name = decode_x_text(d.get("display_name") or username)
         profile = f"https://x.com/{username}"
         suffix = f"\n\n𝕏 {name} · 🔗 Original post\n\u2800"
         html_suffix = f'\n\n<a href="{escape(profile, quote=True)}">𝕏 <b>{escape(name)}</b></a> · <a href="{escape(d["url"], quote=True)}">🔗 Original post</a>\n\u2800'
         text, vplain, vhtml = format_video_links(
-            d["text"], d.get("video_links", []), d["url"], d.get("external_links", [])
+            decode_x_text(d["text"]), d.get("video_links", []), d["url"], d.get("external_links", [])
         )
         suffix = vplain + suffix
         html_suffix = vhtml + html_suffix
         photos = list(d.get("photos") or [])[:10] if with_photos else []
         if photos:
             text = clean_photo_links(text, d.get("photo_links", []))
-        names = dict(d.get("mention_names") or {})
+        names = {k: decode_x_text(v) for k, v in (d.get("mention_names") or {}).items()}
         names.setdefault(username.lower(), name)
         text, spans = x_labels(text, names)
         if photos and self.units(text + suffix) <= 1024:
