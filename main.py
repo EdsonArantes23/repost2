@@ -699,6 +699,7 @@ class Engine:
                     BotCommand("why", "Проверить ссылку X"),
                     BotCommand("db", "База данных"),
                     BotCommand("help", "Помощь"),
+                    BotCommand("addwords", "Добавить слова списком"),
                     BotCommand("clearwords", "Очистить словарь ключевых слов"),
                     BotCommand("clearfans", "Очистить доверенные источники"),
                     BotCommand("clearbloggers", "Очистить общие источники"),
@@ -1623,7 +1624,7 @@ class Engine:
             c.user_data["panel_action"] = action
             await q.message.reply_text(
                 "Отправь "
-                + ("слова через запятую" if "words" in action else "логины или ссылки X, по одному на строку")
+                + ("слова списком: каждое с новой строки или через запятую. Имена и фразы с пробелами сохраняются целиком" if "words" in action else "логины или ссылки X, по одному на строку")
                 + ". Для отмены нажми Главное меню.",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("◀️ Главное меню", callback_data="home")]]
@@ -1718,6 +1719,10 @@ class Engine:
         c.user_data.pop("clear_sources_pending", None)
         cmd = u.message.text.split()[0].split("@")[0][1:].lower()
         args = c.args
+        # Telegram CommandHandler.args splits on whitespace, losing line boundaries.
+        if cmd in ("addword", "addwords", "removeword", "removemanywords"):
+            raw = u.message.text.split(maxsplit=1)
+            args = raw[1:]
         reply = u.message.reply_text
         c.user_data.pop("panel_action", None)
         await self.execute_command(cmd, args, reply, c)
@@ -1929,7 +1934,10 @@ class Engine:
             await reply(f"Словарь очищен. Удалено записей: {count}. Добавьте новые слова через /addwords.")
             return
         if cmd in ("addword", "addwords", "removeword", "removemanywords"):
-            values = re.split(r"[,\n]+", " ".join(args))
+            values = re.split(r"[,\r\n]+", " ".join(args))
+            if not any(v.strip() for v in values):
+                await reply(f"Отправьте /{cmd} и список слов: каждое с новой строки или через запятую.")
+                return
             count = change_keywords(self.db, values, remove=cmd.startswith("remove"))
             await reply(f"Изменено: {count}")
             return
