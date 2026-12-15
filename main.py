@@ -700,6 +700,8 @@ class Engine:
                     BotCommand("db", "База данных"),
                     BotCommand("help", "Помощь"),
                     BotCommand("clearwords", "Очистить словарь ключевых слов"),
+                    BotCommand("clearfans", "Очистить доверенные источники"),
+                    BotCommand("clearbloggers", "Очистить общие источники"),
                 ],
                 scope=BotCommandScopeChat(self.admin),
             )
@@ -1366,6 +1368,8 @@ class Engine:
                 ("➖ Вернуть фильтр", "untrust"),
                 ("🚫 Блокировать", "block"),
                 ("🔓 Разблокировать", "unblock"),
+                ("🗑 Очистить доверенные", "clearfans"),
+                ("🗑 Очистить общие", "clearbloggers"),
             ],
             "words": [
                 ("📋 Список слов", "listwords"),
@@ -1557,6 +1561,16 @@ class Engine:
             self.wake.set()
             await q.message.reply_text("Решение сохранено.")
             return
+        if action.startswith("clear_sources_confirm:"):
+            cmd = action.split(":", 1)[1]
+            pending = c.user_data.pop("clear_sources_pending", None)
+            if cmd in ("clearfans", "clearbloggers") and pending and pending[0] == cmd and time.monotonic() <= pending[1] and pending[2] == q.message.message_id:
+                await q.edit_message_reply_markup(reply_markup=None)
+                await self.execute_command(cmd, ["CONFIRM"], q.message.reply_text, c)
+            else:
+                await q.message.reply_text("Подтверждение устарело. Откройте раздел Источники заново.")
+            return
+        c.user_data.pop("clear_sources_pending", None)
         if action == "confirm":
             pending = c.user_data.pop("confirm", None)
             if pending:
@@ -1615,6 +1629,19 @@ class Engine:
                     [[InlineKeyboardButton("◀️ Главное меню", callback_data="home")]]
                 ),
             )
+            return
+        if action in ("clearfans", "clearbloggers"):
+            c.user_data.pop("panel_action", None)
+            kind = "fan" if action == "clearfans" else "blogger"
+            count = self.db.execute("SELECT count(*) FROM sources WHERE kind=?", (kind,)).fetchone()[0]
+            if not count:
+                await q.message.reply_text("Этот список уже пуст.")
+                return
+            msg = await q.message.reply_text(
+                self.source_clear_prompt(kind, count),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🗑 Подтвердить", callback_data="clear_sources_confirm:" + action), InlineKeyboardButton("Отмена", callback_data="sources")]]),
+            )
+            c.user_data["clear_sources_pending"] = (action, time.monotonic() + 300, msg.message_id)
             return
         if action == "blockedlist":
             names = [
@@ -1688,13 +1715,29 @@ class Engine:
     async def command(self, u, c):
         if not u.effective_user or u.effective_user.id != self.admin or u.effective_chat.type != "private":
             return
+        c.user_data.pop("clear_sources_pending", None)
         cmd = u.message.text.split()[0].split("@")[0][1:].lower()
         args = c.args
         reply = u.message.reply_text
         c.user_data.pop("panel_action", None)
         await self.execute_command(cmd, args, reply, c)
 
+    @staticmethod
+    def source_clear_prompt(kind, count):
+        if kind == "fan":
+            return f"Удалить все настройки доверенных источников ({count})? Они снова будут проходить обычный фильтр ключевых слов. Общие и заблокированные записи не изменятся. X List не изменится."
+        return f"Удалить все настройки общих источников ({count})? Доверенные и заблокированные записи не изменятся. Аккаунты останутся в X List и продолжат проходить фильтр ключевых слов."
+
     async def execute_command(self, cmd, args, reply, c):
+        if cmd in ("clearfans", "clearbloggers"):
+            kind = "fan" if cmd == "clearfans" else "blogger"
+            if list(args) != ["CONFIRM"]:
+                count = self.db.execute("SELECT count(*) FROM sources WHERE kind=?", (kind,)).fetchone()[0]
+                await reply(self.source_clear_prompt(kind, count) + f"\nДля подтверждения: /{cmd} CONFIRM" if count else "Этот список уже пуст.")
+                return
+            count = self.run("DELETE FROM sources WHERE kind=?", (kind,)).rowcount
+            await reply(f"Удалено записей: {count}. Состав X List, словарь, история и очередь не изменены.", reply_markup=self.keyboard("sources"))
+            return
         if cmd == "stats":
             await reply(self.stats(int(args[0]) if args and args[0] in ("1", "7", "30") else 30))
             return
@@ -1832,7 +1875,7 @@ class Engine:
             return
         if cmd == "help":
             await reply(
-                "/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /clearwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock /uncertain\n/why ссылка — причина пропуска X\n/db — размер и очистка\n/stats 30 • /daily — статистика CSV\n/failed • /retry ID — только после отказа\n/adtest текст • /adphrase фраза • /addomain домен • /addel значение • /adrules"
+                "/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /clearfans /clearbloggers /addword /addwords /removeword /removemanywords /listwords /clearwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock /uncertain\n/why ссылка — причина пропуска X\n/db — размер и очистка\n/stats 30 • /daily — статистика CSV\n/failed • /retry ID — только после отказа\n/adtest текст • /adphrase фраза • /addomain домен • /addel значение • /adrules"
             )
             return
         if cmd in (
@@ -1943,7 +1986,7 @@ def main():
     app = Application.builder().token(token).post_init(engine.start).post_shutdown(engine.stop).build()
     app.add_handler(
         CommandHandler(
-            "start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords clearwords status force pause resume test speed trust untrust block unblock uncertain why db stats daily retry failed adtest adphrase addomain addel adrules".split(),
+            "start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers clearfans clearbloggers addword addwords removeword removemanywords listwords clearwords status force pause resume test speed trust untrust block unblock uncertain why db stats daily retry failed adtest adphrase addomain addel adrules".split(),
             engine.command,
         )
     )
