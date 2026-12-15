@@ -1,5 +1,5 @@
 from io import BytesIO
-import asyncio, os, re, sqlite3, time, logging, json, unicodedata
+import asyncio, os, re, sqlite3, time, logging, json
 from pathlib import Path
 from html import escape, unescape
 from urllib.parse import urlsplit
@@ -540,53 +540,6 @@ def x_body_html(text, spans, offset=0):
     return "".join(chunks)
 
 
-def keyword_key(value):
-    """Case-insensitive Latin accent folding, without changing other scripts."""
-    result = []
-    latin = False
-    for ch in unicodedata.normalize("NFD", value.casefold()):
-        if unicodedata.category(ch).startswith("M"):
-            if not latin:
-                result.append(ch)
-        else:
-            latin = unicodedata.name(ch, "").startswith("LATIN ")
-            result.append(ch)
-    return " ".join(unicodedata.normalize("NFC", "".join(result)).split())
-
-
-def keyword_hits(text, words):
-    normalized = keyword_key(text)
-    hits = []
-    seen = set()
-    for word in words:
-        key = keyword_key(word)
-        if key and key not in seen and re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", normalized):
-            hits.append(word)
-            seen.add(key)
-    return hits
-
-
-def change_keywords(db, values, remove=False):
-    """Retain spelling in the database; compare both old and new entries by key."""
-    count = 0
-    with db:
-        existing = {}
-        for (word,) in db.execute("SELECT word FROM words"):
-            existing.setdefault(keyword_key(word), []).append(word)
-        for value in values:
-            word = value.strip().lower()
-            key = keyword_key(word)
-            if not key:
-                continue
-            if remove:
-                for old in existing.pop(key, []):
-                    count += db.execute("DELETE FROM words WHERE word=?", (old,)).rowcount
-            elif key not in existing:
-                count += db.execute("INSERT OR IGNORE INTO words VALUES(?)", (word,)).rowcount
-                existing[key] = [word]
-    return count
-
-
 class Engine:
     def __init__(self):
         self.admin = int(env("ADMIN_ID"))
@@ -679,7 +632,9 @@ class Engine:
         for p in (self.path / "keywords.txt", Path("keywords.txt")):
             if p.exists():
                 values += p.read_text(encoding="utf-8").splitlines()
-        change_keywords(self.db, values)
+        for w in values:
+            if w.strip():
+                self.run("INSERT OR IGNORE INTO words VALUES(?)", (w.strip().lower(),))
         self.run("INSERT INTO settings VALUES('seeded','1')")
 
     async def start(self, app):
@@ -699,7 +654,6 @@ class Engine:
                     BotCommand("why", "Проверить ссылку X"),
                     BotCommand("db", "База данных"),
                     BotCommand("help", "Помощь"),
-                    BotCommand("clearwords", "Очистить словарь ключевых слов"),
                 ],
                 scope=BotCommandScopeChat(self.admin),
             )
@@ -760,7 +714,7 @@ class Engine:
             self.event("blocked", name, pid)
             return
         text = t.rawContent or ""
-        hits = keyword_hits(text, words)
+        hits = [w for w in words if re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", text, re.I)]
         if kind != "fan" and not hits:
             self.event("filtered", name, pid, f"Проверено ключей • {len(words)}")
             return
@@ -1371,7 +1325,6 @@ class Engine:
                 ("📋 Список слов", "listwords"),
                 ("➕ Добавить", "addwords"),
                 ("➖ Удалить", "removemanywords"),
-                ("🗑 Очистить словарь", "clearwords"),
                 ("🔍 Проверить фильтр", "filtertest"),
             ],
             "publish": [
@@ -1665,7 +1618,11 @@ class Engine:
             await u.message.reply_text("Настройка сохранена.")
             return
         if action == "filtertest":
-            matches = keyword_hits(u.message.text, [r[0] for r in self.db.execute("SELECT word FROM words")])
+            matches = [
+                r[0]
+                for r in self.db.execute("SELECT word FROM words")
+                if re.search(r"(?<!\w)" + re.escape(r[0]) + r"(?!\w)", u.message.text, re.I)
+            ]
             await u.message.reply_text("Совпадения: " + (", ".join(matches) or "нет"))
             return
         if action in ("untrust", "unblock", "removemanywords"):
@@ -1832,7 +1789,7 @@ class Engine:
             return
         if cmd == "help":
             await reply(
-                "/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /clearwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock /uncertain\n/why ссылка — причина пропуска X\n/db — размер и очистка\n/stats 30 • /daily — статистика CSV\n/failed • /retry ID — только после отказа\n/adtest текст • /adphrase фраза • /addomain домен • /addel значение • /adrules"
+                "/addfan /addmanyfan /addblogger /addmanyblogger /removefan /removeblogger /removemanyblogger /listfan /listbloggers /addword /addwords /removeword /removemanywords /listwords /status /force /pause /resume /test /speed /trust /untrust /block /unblock /uncertain\n/why ссылка — причина пропуска X\n/db — размер и очистка\n/stats 30 • /daily — статистика CSV\n/failed • /retry ID — только после отказа\n/adtest текст • /adphrase фраза • /addomain домен • /addel значение • /adrules"
             )
             return
         if cmd in (
@@ -1872,22 +1829,17 @@ class Engine:
             for i in range(0, len(result), 3500):
                 await reply(result[i : i + 3500])
             return
-        if cmd == "clearwords":
-            if list(args) != ["CONFIRM"]:
-                count = self.db.execute("SELECT count(*) FROM words").fetchone()[0]
-                if not count:
-                    await reply("Словарь уже пуст.")
-                    return
-                await reply(
-                    f"Удалить все ключевые слова ({count})? Обычные источники перестанут проходить фильтр; доверенные продолжат работать. История, очередь и AntiAds не изменятся.\nДля подтверждения отправьте /clearwords CONFIRM"
-                )
-                return
-            count = self.run("DELETE FROM words").rowcount
-            await reply(f"Словарь очищен. Удалено записей: {count}. Добавьте новые слова через /addwords.")
-            return
         if cmd in ("addword", "addwords", "removeword", "removemanywords"):
-            values = re.split(r"[,\n]+", " ".join(args))
-            count = change_keywords(self.db, values, remove=cmd.startswith("remove"))
+            values = " ".join(args).split(",")
+            count = 0
+            for w in values:
+                if w.strip():
+                    count += self.run(
+                        "DELETE FROM words WHERE word=?"
+                        if cmd.startswith("remove")
+                        else "INSERT OR IGNORE INTO words VALUES(?)",
+                        (w.strip().lower(),),
+                    ).rowcount
             await reply(f"Изменено: {count}")
             return
         if cmd == "force":
@@ -1943,7 +1895,7 @@ def main():
     app = Application.builder().token(token).post_init(engine.start).post_shutdown(engine.stop).build()
     app.add_handler(
         CommandHandler(
-            "start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords clearwords status force pause resume test speed trust untrust block unblock uncertain why db stats daily retry failed adtest adphrase addomain addel adrules".split(),
+            "start help addfan addmanyfan addblogger addmanyblogger removefan removeblogger removemanyblogger listfan listbloggers addword addwords removeword removemanywords listwords status force pause resume test speed trust untrust block unblock uncertain why db stats daily retry failed adtest adphrase addomain addel adrules".split(),
             engine.command,
         )
     )
