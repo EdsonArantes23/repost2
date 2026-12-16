@@ -701,6 +701,8 @@ class Engine:
                     BotCommand("help", "Помощь"),
                     BotCommand("addwords", "Добавить слова списком"),
                     BotCommand("clearwords", "Очистить словарь ключевых слов"),
+                    BotCommand("addmanyfan", "Добавить доверенные списком"),
+                    BotCommand("addmanyblogger", "Добавить общие списком"),
                     BotCommand("clearfans", "Очистить доверенные источники"),
                     BotCommand("clearbloggers", "Очистить общие источники"),
                 ],
@@ -1364,6 +1366,8 @@ class Engine:
             "sources": [
                 ("⭐ Доверенные", "listfan"),
                 ("📰 Общие", "listbloggers"),
+                ("➕ Доверенные", "addmanyfan"),
+                ("➕ Общие", "addmanyblogger"),
                 ("🚫 Заблокированные", "blockedlist"),
                 ("➕ Доверять", "trust"),
                 ("➖ Вернуть фильтр", "untrust"),
@@ -1620,6 +1624,14 @@ class Engine:
                 else "Введите число: " + ("15–3600 секунд" if action == "interval" else "20–200 публикаций")
             )
             return
+        if action in ("addmanyfan", "addmanyblogger"):
+            c.user_data["panel_action"] = action
+            label = "⭐ Доверенные (без фильтра слов)" if action == "addmanyfan" else "📰 Общие (с фильтром слов)"
+            await q.message.reply_text(
+                label + "\nОтправь логины или ссылки на профили X одним сообщением: по одному на строку или через запятую. Если аккаунт уже в другой категории, он будет перенесён. Заблокированные аккаунты не изменятся до разблокировки.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена", callback_data="sources")]]),
+            )
+            return
         if action in ("trust", "untrust", "block", "unblock", "addwords", "removemanywords"):
             c.user_data["panel_action"] = action
             await q.message.reply_text(
@@ -1663,7 +1675,7 @@ class Engine:
         if action in ("why", "adtest", "adphrase", "addomain", "addel"):
             await self.execute_command(action, [u.message.text], u.message.reply_text, c)
             return
-        if action != "filtertest" and LINK.fullmatch(u.message.text.strip()):
+        if not action and LINK.fullmatch(u.message.text.strip()):
             await u.message.reply_text(why(self, u.message.text))
             return
         if action == "official_thread":
@@ -1892,22 +1904,36 @@ class Engine:
             "removeblogger",
             "removemanyblogger",
         ):
-            names = [self.normalize(v) for v in re.split(r"[\s,]+", " ".join(args)) if v]
-            count = 0
-            for n in names:
-                if not re.fullmatch(r"[a-z0-9_]{1,15}", n):
+            kind = "fan" if "fan" in cmd else "blogger"
+            names, invalid = [], []
+            for v in re.split(r"[\s,]+", " ".join(args).strip()):
+                if not v:
                     continue
-                if cmd.startswith("remove"):
-                    count += self.run(
-                        "DELETE FROM sources WHERE name=? AND kind=?",
-                        (n, "fan" if "fan" in cmd else "blogger"),
-                    ).rowcount
-                else:
-                    count += self.run(
-                        "INSERT INTO sources(name,kind,since) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET kind=excluded.kind",
-                        (n, "fan" if "fan" in cmd else "blogger", time.time()),
-                    ).rowcount
-            await reply(f"Изменено: {count}. Это настройки фильтрации; состав ленты управляется в X.")
+                n = self.normalize(v)
+                if not re.fullmatch(r"[a-z0-9_]{1,15}", n):
+                    invalid.append(v)
+                elif n not in names:
+                    names.append(n)
+            if not names:
+                await reply("Нет корректных логинов. Отправьте @username или ссылку на профиль X, по одному на строку.")
+                return
+            count = moved = unchanged = blocked = 0
+            with self.db:
+                for n in names:
+                    row = self.db.execute("SELECT kind FROM sources WHERE name=?", (n,)).fetchone()
+                    previous = row[0] if row else None
+                    if cmd.startswith("remove"):
+                        count += self.db.execute("DELETE FROM sources WHERE name=? AND kind=?", (n, kind)).rowcount
+                    elif previous == "blocked":
+                        blocked += 1
+                    elif previous == kind:
+                        unchanged += 1
+                    else:
+                        self.db.execute("INSERT INTO sources(name,kind,since) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET kind=excluded.kind", (n, kind, time.time()))
+                        count += 1
+                        moved += int(previous is not None)
+            label = "⭐ Доверенные" if kind == "fan" else "📰 Общие"
+            await reply(f"{label}\nИзменено: {count} (перенесено: {moved})\nУже в категории: {unchanged}\nЗаблокированных пропущено: {blocked}\nНекорректных записей: {len(invalid)}\nСостав X List не изменён.", reply_markup=self.keyboard("sources"))
             return
         if cmd in ("listfan", "listbloggers", "listwords"):
             rows = self.db.execute(
